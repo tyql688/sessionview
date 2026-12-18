@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Qoder (international) sessions: the provider reads `$QODER_CONFIG_DIR/projects` (default `~/.qoder/projects`) transcripts written in Claude Code's JSONL wire format, including `custom-title`/`ai-title` renames, thinking, tool calls and results, inline image sources (remote URL or data URI), `api_retry` diagnostics, compaction boundaries, and `subagents/agent-*.jsonl` child sessions linked from the parent Agent result. Qoder zeroes its per-call token counters and bills in provider credits, so per-call usage is estimated from the visible transcript with the same chars/4 convention as Antigravity (timestamped, per model, attached to the closing message and emitted as a usage event), while `compact_boundary.compactUsage` carries the one real token count per compaction — normalized from its cache-inclusive total into disjoint counters and attributed to the model in effect for the session so totals and per-model stats agree. Sessions resume through `qoder --resume <id>`.
+
 ## [0.8.5] - 2026-10-20
 
 ### Fixed

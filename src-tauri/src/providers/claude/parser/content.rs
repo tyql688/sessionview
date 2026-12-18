@@ -11,6 +11,7 @@ use crate::provider::util::RenderedToolOutput;
 use crate::tool_metadata::ToolResultFacts;
 
 use super::super::images::{count_image_markers, normalize_image_source_segments};
+use super::TranscriptFormat;
 
 pub(super) fn tool_result_facts<'a>(
     result_item: &'a Value,
@@ -62,9 +63,17 @@ pub(super) fn dedup_hash_from_entry(entry: &Value) -> Option<String> {
     Some(format!("{base}:{content_hash:x}"))
 }
 
-/// Extract token usage from a message's `usage` field.
+/// Extract token usage from a message's `usage` field. Zero-token usage
+/// objects (Qoder leaves every assistant call's counters at zero and reports
+/// provider credits instead) yield `None`.
 pub(super) fn extract_token_usage(message: &Value) -> Option<TokenUsage> {
-    let value = message.get("usage")?;
+    let usage = extract_usage_object(message.get("usage")?)?;
+    (usage.total_tokens() > 0).then_some(usage)
+}
+
+/// Normalize a usage object (Claude's `message.usage`, Qoder's
+/// `compactUsage`) into the four token counters.
+pub(super) fn extract_usage_object(value: &Value) -> Option<TokenUsage> {
     let mut usage = crate::provider::util::token_usage_from(
         value,
         &crate::provider::util::UsageKeys {
@@ -88,13 +97,10 @@ pub(super) fn extract_token_usage(message: &Value) -> Option<TokenUsage> {
                     .unwrap_or(0),
             );
         let Ok(total) = u32::try_from(total) else {
-            log::warn!("Claude cache creation usage exceeds the supported token range");
+            log::warn!("cache creation usage exceeds the supported token range");
             return None;
         };
         usage.cache_creation_input_tokens = usage.cache_creation_input_tokens.max(total);
-    }
-    if usage.total_tokens() == 0 {
-        return None;
     }
     Some(usage)
 }
@@ -102,7 +108,7 @@ pub(super) fn extract_token_usage(message: &Value) -> Option<TokenUsage> {
 /// Extract text content from a message object.
 /// The `content` field can be a string or an array of typed blocks.
 /// Handles both "text" and "tool_use" content blocks.
-pub(super) fn extract_message_content(message: &Value) -> String {
+pub(super) fn extract_message_content(message: &Value, format: TranscriptFormat) -> String {
     let content = message.get("content");
     match content {
         Some(Value::String(s)) => s.clone(),
@@ -141,7 +147,19 @@ pub(super) fn extract_message_content(message: &Value) -> String {
                         }
                     }
                     "image" => {
-                        image_block_count += 1;
+                        // Qoder records the source inside the block (a remote
+                        // URL or a data URI). Claude Code writes a bare
+                        // placeholder here and a later isMeta turn carries
+                        // the local cache path for the merge below.
+                        let inline = match format {
+                            TranscriptFormat::Qoder => qoder_inline_image_marker(item),
+                            TranscriptFormat::Claude => None,
+                        };
+                        if let Some(marker) = inline {
+                            parts.push(marker);
+                        } else {
+                            image_block_count += 1;
+                        }
                     }
                     other => {
                         log::debug!(
@@ -160,6 +178,102 @@ pub(super) fn extract_message_content(message: &Value) -> String {
             parts.join("\n")
         }
         _ => String::new(),
+    }
+}
+
+/// Render a Qoder `image` block's inline source as the canonical
+/// `[Image: source: ...]` marker. Blocks without a resolvable source return
+/// `None` so the caller keeps its placeholder count instead of inventing a
+/// path.
+fn qoder_inline_image_marker(item: &Value) -> Option<String> {
+    let source = item.get("source")?;
+    match source
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("base64")
+    {
+        "url" => source
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(|url| format!("[Image: source: {url}]")),
+        "base64" => {
+            let data = source
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|data| !data.is_empty())?;
+            let media = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("image/png");
+            Some(format!("[Image: source: data:{media};base64,{data}]"))
+        }
+        other => {
+            log::debug!("unknown Qoder image source type '{other}'");
+            None
+        }
+    }
+}
+
+/// Qoder only: local token estimation for a model call.
+///
+/// Qoder writes its per-call `message.usage` token counters as zero — it
+/// records `credits` and `context_usage_ratio` instead — so usage is
+/// estimated from the visible transcript with the same chars/4 convention
+/// the Antigravity parser uses: input is the cumulative context seen before
+/// the call (restarting at each compaction boundary, which replaces the
+/// prompt with a summary), output is what the call generated (thinking,
+/// text, and tool-call arguments across the records sharing one message
+/// id). Hidden provider attachments and system prompts are not counted.
+#[derive(Default)]
+pub(super) struct QoderTokenEstimate {
+    context_chars: usize,
+    turn_message_id: Option<String>,
+    turn_chars: usize,
+}
+
+impl QoderTokenEstimate {
+    /// Account visible prompt content that is not assistant output (user
+    /// text and tool results).
+    pub(super) fn add_context(&mut self, chars: usize) {
+        self.context_chars += chars;
+    }
+
+    /// Compaction replaces the prompt with a summary; the running context
+    /// restarts from the summary turn that follows the boundary.
+    pub(super) fn reset_context(&mut self) {
+        self.context_chars = 0;
+        self.turn_message_id = None;
+        self.turn_chars = 0;
+    }
+
+    /// Account one assistant record's generated characters. Qoder puts the
+    /// call's `message.usage` on the last record of a message id, so
+    /// `closes_call` marks the record that yields the estimated usage.
+    pub(super) fn record_output(
+        &mut self,
+        message_id: Option<&str>,
+        chars: usize,
+        closes_call: bool,
+    ) -> Option<TokenUsage> {
+        if self.turn_message_id.as_deref() != message_id {
+            self.turn_message_id = message_id.map(str::to_string);
+            self.turn_chars = 0;
+        }
+        self.turn_chars += chars;
+        self.context_chars += chars;
+        if !closes_call {
+            return None;
+        }
+        let input_tokens = ((self.context_chars - self.turn_chars) / 4).max(1) as u32;
+        let output_tokens = (self.turn_chars / 4).max(1) as u32;
+        Some(TokenUsage {
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+        })
     }
 }
 

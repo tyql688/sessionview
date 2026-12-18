@@ -295,7 +295,7 @@ pub(crate) fn subagent_meta_title(source_path: &str) -> Option<String> {
         Ok(content) => content,
         Err(error) => {
             log::warn!(
-                "failed to read Claude subagent meta '{}': {error}",
+                "failed to read subagent meta '{}': {error}",
                 meta_path.display()
             );
             return None;
@@ -305,7 +305,7 @@ pub(crate) fn subagent_meta_title(source_path: &str) -> Option<String> {
         Ok(json) => json,
         Err(error) => {
             log::warn!(
-                "failed to parse Claude subagent meta '{}': {error}",
+                "failed to parse subagent meta '{}': {error}",
                 meta_path.display()
             );
             return None;

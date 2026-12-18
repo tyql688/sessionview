@@ -15,6 +15,7 @@ export const SUBAGENT_FILE_PROVIDERS = new Set([
   "copilot",
   "commandcode",
   "dsh",
+  "qoder",
 ]);
 
 /**

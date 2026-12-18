@@ -74,6 +74,7 @@ SessionView 当前读取以下工具的本地历史：
 - MiniMax Code
 - GitHub Copilot CLI
 - Command Code
+- Qoder
 
 当源工具提供足够信息时，SessionView 也可以在对应终端代理中恢复所选会话；CC-Mirror 会跟随配置的变体。解析深度取决于各工具本地实际记录了什么；只要源数据提供，SessionView 会统一消息、工具调用、思考/推理块、Token 用量、图片和子会话。
 
@@ -115,7 +116,7 @@ API 请求都必须携带该 token）。
 SESSIONVIEW_EXTRA_HOMES=/mnt/c/Users/<you> npx sessionview
 ```
 
-它是 PATH 风格的绝对路径列表（以 `:` 分隔；Windows 上为 `;`），在启动时读取一次。每个额外主目录都按各工具的默认位置读取（`.claude`、`.codex`、`.dsh` 等；OpenCode 位于 `AppData/Local` 或 `.local/share`）；`$DSH_HOME`、`$COPILOT_HOME`、`$MINIMAX_DATA_DIR` 等单工具覆盖只作用于你自己的主目录。同一会话出现在多个主目录时只索引一次。共用同一索引的每个 SessionView 进程都应设置该变量——未设置的进程会保留其他主目录的会话，但不再刷新它们。
+它是 PATH 风格的绝对路径列表（以 `:` 分隔；Windows 上为 `;`），在启动时读取一次。每个额外主目录都按各工具的默认位置读取（`.claude`、`.codex`、`.dsh` 等；OpenCode 位于 `AppData/Local` 或 `.local/share`）；`$DSH_HOME`、`$COPILOT_HOME`、`$MINIMAX_DATA_DIR`、`$QODER_CONFIG_DIR` 等单工具覆盖只作用于你自己的主目录。同一会话出现在多个主目录时只索引一次。共用同一索引的每个 SessionView 进程都应设置该变量——未设置的进程会保留其他主目录的会话，但不再刷新它们。
 
 ## 快速开始
 

@@ -118,6 +118,7 @@ type TailParseFn = fn(&Path, usize) -> Option<(Vec<Message>, u32)>;
 fn tail_parser_for(provider: &Provider) -> Option<TailParseFn> {
     match provider {
         Provider::Claude | Provider::CcMirror => Some(claude_tail),
+        Provider::Qoder => Some(qoder_tail),
         Provider::Codex => Some(codex_tail),
         Provider::Antigravity => Some(antigravity_tail),
         Provider::Kimi => Some(kimi_tail),
@@ -134,6 +135,12 @@ fn tail_parser_for(provider: &Provider) -> Option<TailParseFn> {
 
 fn claude_tail(path: &Path, target_messages: usize) -> Option<(Vec<Message>, u32)> {
     crate::providers::claude::parser::parse_session_tail(path, target_messages)
+        .map(|tail| (tail.messages, tail.parse_warning_count))
+}
+
+fn qoder_tail(path: &Path, target_messages: usize) -> Option<(Vec<Message>, u32)> {
+    use crate::providers::claude::parser::{TranscriptFormat, parse_session_tail_for};
+    parse_session_tail_for(path, target_messages, TranscriptFormat::Qoder)
         .map(|tail| (tail.messages, tail.parse_warning_count))
 }
 

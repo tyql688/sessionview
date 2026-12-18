@@ -40,7 +40,8 @@
           "$HOME/.dsh/sessions/**",
           "$HOME/.minimax/v2/**",
           "$HOME/.copilot/**",
-          "$HOME/.commandcode/projects/**"
+          "$HOME/.commandcode/projects/**",
+          "$HOME/.qoder/projects/**"
         ]
       }
     }

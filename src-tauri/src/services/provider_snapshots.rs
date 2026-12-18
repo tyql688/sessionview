@@ -133,6 +133,7 @@ mod tests {
                 Provider::Mcode,
                 Provider::Copilot,
                 Provider::CommandCode,
+                Provider::Qoder,
             ]
         );
         assert_eq!(snapshots.len(), Provider::all().len());

@@ -4,7 +4,8 @@
 
 use serde_json::Value;
 
-use crate::models::{Message, MessageKind, MessageRole, Provider, TokenUsage};
+use crate::models::{Message, MessageRole, TokenUsage};
+use crate::provider::UsageEvent;
 use crate::provider::util::is_system_content;
 use crate::tool_metadata::{
     ToolCallFacts, build_tool_metadata, canonical_tool_name, enrich_tool_metadata,
@@ -18,8 +19,9 @@ use super::content::{
     extract_message_content, extract_token_usage, extract_tool_result_content,
     is_tool_result_message, tool_result_facts, unique_hash_from_entry,
 };
-use super::text_clean::{LocalCommandText, extract_teammate_mail, format_local_command_text};
-use super::{ParseState, PendingToolResult, ScanAccum};
+use super::system::{append_local_command_message, append_system_message};
+use super::text_clean::{extract_teammate_mail, format_local_command_text};
+use super::{ParseState, PendingToolResult, ScanAccum, TranscriptFormat};
 
 pub(super) fn preserves_pending_user_message(line_type: &str) -> bool {
     // `agent-name` is intentionally NOT listed here: the explicit
@@ -117,6 +119,7 @@ fn is_image_scale_note(text: &str) -> bool {
 }
 
 fn standalone_tool_result_message(
+    format: TranscriptFormat,
     result_text: String,
     is_raw: bool,
     result_item: &Value,
@@ -126,9 +129,9 @@ fn standalone_tool_result_message(
     timestamp: Option<String>,
 ) -> Message {
     let raw_name = infer_tool_name_from_orphan_result(top_level_result, use_id);
-    let canonical_name = canonical_tool_name(Provider::Claude, &raw_name);
+    let canonical_name = canonical_tool_name(format.provider(), &raw_name);
     let mut metadata = build_tool_metadata(ToolCallFacts {
-        provider: Provider::Claude,
+        provider: format.provider(),
         raw_name: &raw_name,
         input: None,
         call_id: use_id,
@@ -151,6 +154,7 @@ pub(super) fn flush_pending_tool_results(state: &mut ParseState) {
     let pending = std::mem::take(&mut state.pending_tool_results_by_use_id);
     for (use_id, result) in pending {
         state.messages.push(standalone_tool_result_message(
+            state.format,
             result.result_text,
             result.is_raw,
             &result.result_item,
@@ -180,10 +184,11 @@ pub(super) fn handle_user_message(
         return;
     }
 
-    let text = extract_message_content(msg);
+    let text = extract_message_content(msg, state.format);
     if text.trim().is_empty() {
         return;
     }
+    state.qoder_estimate.add_context(text.len());
     // Compaction summaries arrive as user-role lines flagged `isCompactSummary`
     // — harness output, not typed input. Route them to the same collapsed
     // [context_compacted] row as Codex/Grok/Pi compaction markers.
@@ -284,6 +289,7 @@ fn handle_tool_result(
                 continue;
             }
             if !rendered.text.trim().is_empty() {
+                state.qoder_estimate.add_context(rendered.text.len());
                 state.content_parts.push(rendered.text.clone());
             }
             let use_id = result_item.get("tool_use_id").and_then(|i| i.as_str());
@@ -336,6 +342,7 @@ fn handle_tool_result(
 
                 // No matching tool_use found -- emit as standalone
                 state.messages.push(standalone_tool_result_message(
+                    state.format,
                     rendered.text,
                     rendered.is_raw,
                     result_item,
@@ -368,11 +375,19 @@ pub(super) fn handle_assistant_message(
         .get("model")
         .and_then(|m| m.as_str())
         .map(|s| s.to_string());
+    if let Some(model) = per_message_model
+        .as_deref()
+        .filter(|model| !model.is_empty() && *model != "<synthetic>")
+    {
+        state.active_model = Some(model.to_string());
+    }
 
     // Extract token usage for this assistant turn
-    let turn_usage = extract_token_usage(msg);
     let turn_start = state.messages.len();
     let mut tool_indices = Vec::new();
+    // Characters this record generated — the input for Qoder's local token
+    // estimate (see `QoderTokenEstimate`).
+    let mut output_chars = 0usize;
 
     // Split assistant messages: text parts as assistant, tool_use as tool
     if let Some(Value::Array(arr)) = msg.get("content") {
@@ -384,6 +399,7 @@ pub(super) fn handle_assistant_message(
                     if let Some(t) = item.get("thinking").and_then(|t| t.as_str())
                         && !t.trim().is_empty()
                     {
+                        output_chars += t.len();
                         // Emit thinking as a separate assistant message with marker
                         state.messages.push(Message {
                             timestamp: timestamp.clone(),
@@ -395,6 +411,7 @@ pub(super) fn handle_assistant_message(
                     if let Some(t) = item.get("text").and_then(|t| t.as_str())
                         && !t.trim().is_empty()
                     {
+                        output_chars += t.len();
                         text_parts.push(t.to_string());
                     }
                 }
@@ -414,7 +431,7 @@ pub(super) fn handle_assistant_message(
                     let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
                     let use_id = item.get("id").and_then(|i| i.as_str());
                     let metadata = build_tool_metadata(ToolCallFacts {
-                        provider: Provider::Claude,
+                        provider: state.format.provider(),
                         raw_name: name,
                         input: item.get("input"),
                         call_id: use_id,
@@ -422,6 +439,7 @@ pub(super) fn handle_assistant_message(
                     });
                     let canonical_name = metadata.canonical_name.clone();
                     let input = item.get("input").map(std::string::ToString::to_string);
+                    output_chars += input.as_ref().map_or(0, String::len);
                     let msg_idx = state.messages.len();
                     state.messages.push(Message {
                         timestamp: timestamp.clone(),
@@ -493,8 +511,9 @@ pub(super) fn handle_assistant_message(
         }
     } else {
         // content is a plain string
-        let text = extract_message_content(msg);
+        let text = extract_message_content(msg, state.format);
         if !text.trim().is_empty() {
+            output_chars += text.len();
             state.content_parts.push(text.clone());
             state.messages.push(Message {
                 timestamp: timestamp.clone(),
@@ -503,6 +522,36 @@ pub(super) fn handle_assistant_message(
             });
         }
     }
+
+    // Qoder's per-call token counters are zero; estimate them locally and
+    // emit an event per call (events are authoritative once non-empty, so
+    // the compaction usage written by `record_compaction_usage` needs the
+    // per-call remainder to cover the session).
+    let estimated_usage = if state.format == TranscriptFormat::Qoder {
+        let closes_call = msg.get("usage").is_some_and(Value::is_object);
+        let message_id = msg.get("id").and_then(Value::as_str);
+        let estimated = state
+            .qoder_estimate
+            .record_output(message_id, output_chars, closes_call);
+        if let Some(usage) = &estimated {
+            state.usage_events.push(UsageEvent {
+                timestamp: timestamp.clone().unwrap_or_default(),
+                model: per_message_model.clone().unwrap_or_default(),
+                turn_count: 1,
+                input_tokens: u64::from(usage.input_tokens),
+                output_tokens: u64::from(usage.output_tokens),
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                usage_hash: message_id.map(str::to_string),
+                cost_usd: None,
+                cost_is_estimate: false,
+            });
+        }
+        estimated
+    } else {
+        None
+    };
+    let turn_usage = extract_token_usage(msg).or(estimated_usage);
 
     // Attach token usage + dedup hash to the last assistant/tool message of this turn.
     attach_turn_usage(
@@ -533,7 +582,19 @@ fn attach_turn_usage(
     timestamp: Option<String>,
 ) {
     if let Some(usage) = turn_usage {
-        let hash = unique_hash_from_entry(entry);
+        // Qoder has no `requestId`; its `message.id` alone identifies the
+        // call, so it is the dedup key (same role as mcode's message id).
+        let hash = unique_hash_from_entry(entry).or_else(|| {
+            if state.format == TranscriptFormat::Qoder {
+                entry
+                    .get("message")
+                    .and_then(|m| m.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        });
         if let Some(last_msg) = state.messages[turn_start..]
             .iter_mut()
             .filter(|m| m.role != MessageRole::System)
@@ -572,168 +633,6 @@ pub(super) fn handle_summary(
         *summary_text = Some(s.to_string());
     }
     flush_pending(state);
-}
-
-/// Handle a "system" line: emit human-readable summaries of system subtypes.
-pub(super) fn handle_system_message(
-    entry: &Value,
-    state: &mut ParseState,
-    timestamp: Option<String>,
-) {
-    flush_pending(state);
-
-    let subtype = match entry.get("subtype").and_then(|s| s.as_str()) {
-        Some(s) => s,
-        None => return,
-    };
-
-    let content = match subtype {
-        "turn_duration" => {
-            let duration_ms = entry
-                .get("durationMs")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let message_count = entry
-                .get("messageCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            format!(
-                "[turn_duration] {:.1}s, {} messages",
-                duration_ms / 1000.0,
-                message_count
-            )
-        }
-        "compact_boundary" => {
-            let pre_tokens = entry
-                .get("compactMetadata")
-                .and_then(|m| m.get("preTokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if pre_tokens < 1000 {
-                format!("[compact_boundary] {} tokens", pre_tokens)
-            } else {
-                format!(
-                    "[compact_boundary] {:.1}k tokens",
-                    pre_tokens as f64 / 1000.0
-                )
-            }
-        }
-        "microcompact_boundary" => {
-            let metadata = entry.get("microcompactMetadata");
-            let pre_tokens = metadata
-                .and_then(|m| m.get("preTokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let tokens_saved = metadata
-                .and_then(|m| m.get("tokensSaved"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            format!(
-                "[microcompact_boundary] {:.1}k tokens saved {:.1}k",
-                pre_tokens as f64 / 1000.0,
-                tokens_saved as f64 / 1000.0
-            )
-        }
-        "stop_hook_summary" => {
-            let hook_count = entry.get("hookCount").and_then(|v| v.as_u64()).unwrap_or(0);
-            let hook_details: Vec<String> = entry
-                .get("hookInfos")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .map(|h| {
-                            let cmd = h
-                                .get("command")
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("unknown");
-                            let ms = h.get("durationMs").and_then(|d| d.as_u64()).unwrap_or(0);
-                            format!("{cmd} ({ms}ms)")
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            format!(
-                "[stop_hook_summary] {} hooks: {}",
-                hook_count,
-                hook_details.join(", ")
-            )
-        }
-        "api_error" => {
-            let code = entry
-                .get("cause")
-                .and_then(|c| c.get("code"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("Unknown");
-            let retry = entry
-                .get("retryAttempt")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let max_retries = entry
-                .get("maxRetries")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            format!("[api_error] {code} (retry {retry}/{max_retries})")
-        }
-        "away_summary" => entry
-            .get("content")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|content| format!("[away_summary] {content}"))
-            .unwrap_or_else(|| "[away_summary]".to_string()),
-        "scheduled_task_fire" => entry
-            .get("content")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|content| format!("[scheduled_task_fire] {content}"))
-            .unwrap_or_else(|| "[scheduled_task_fire]".to_string()),
-        "local_command" => {
-            let Some(command) = entry
-                .get("content")
-                .and_then(|v| v.as_str())
-                .and_then(format_local_command_text)
-            else {
-                return;
-            };
-            append_local_command_message(state, command, timestamp);
-            return;
-        }
-        "informational" => {
-            let Some(content) = entry
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(super::text_clean::clean_system_text)
-                .filter(|s| !s.is_empty())
-            else {
-                return;
-            };
-            format!("[informational] {content}")
-        }
-        _ => return,
-    };
-
-    append_system_message(state, content, timestamp);
-}
-
-fn append_system_message(state: &mut ParseState, content: String, timestamp: Option<String>) {
-    state.messages.push(Message {
-        timestamp,
-        ..Message::system(content)
-    });
-}
-
-fn append_local_command_message(
-    state: &mut ParseState,
-    command: LocalCommandText,
-    timestamp: Option<String>,
-) {
-    let message = match command.kind {
-        MessageKind::CommandInput => Message::command_input(command.content),
-        MessageKind::CommandOutput => Message::command_output(command.content),
-    };
-    state.messages.push(Message {
-        timestamp,
-        ..message
-    });
 }
 
 pub(super) fn handle_pr_link(entry: &Value, state: &mut ParseState, timestamp: Option<String>) {

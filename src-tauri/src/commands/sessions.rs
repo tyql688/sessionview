@@ -313,7 +313,7 @@ pub async fn get_child_sessions(
             .context("failed to load child sessions")?;
         hydrate_variant_names(&mut sessions);
         for session in &mut sessions {
-            if session.provider != Provider::Claude
+            if !matches!(session.provider, Provider::Claude | Provider::Qoder)
                 || !session.is_sidechain
                 || session.title != "Untitled"
             {
