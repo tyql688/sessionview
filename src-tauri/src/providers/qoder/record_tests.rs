@@ -22,12 +22,12 @@ fn qoder_call_usage_is_estimated_from_visible_chars() {
     let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).expect("parse");
     // "Hello Qoder" (11) is the prompt; a1 generates 7 + 18 + 17 chars
     // ("plan it", "Running a command.", the Bash input JSON). The first call
-    // has no cached prefix, so its 2-token prompt is a cache write.
+    // has no cached prefix, so its 2-token prompt is uncached input.
     assert_eq!(parsed.usage_events.len(), 1);
     let event = &parsed.usage_events[0];
-    assert_eq!(event.input_tokens, 0);
+    assert_eq!(event.input_tokens, 2);
     assert_eq!(event.cache_read_input_tokens, 0);
-    assert_eq!(event.cache_creation_input_tokens, 2);
+    assert_eq!(event.cache_creation_input_tokens, 0);
     assert_eq!(event.output_tokens, 10);
     assert_eq!(event.model, "qmodel-example");
     assert_eq!(event.timestamp, "2026-06-01T10:00:01.000Z");
@@ -42,9 +42,9 @@ fn qoder_call_usage_is_estimated_from_visible_chars() {
         .token_usage
         .as_ref()
         .expect("estimated usage on the call");
-    assert_eq!(usage.input_tokens, 0);
+    assert_eq!(usage.input_tokens, 2);
     assert_eq!(usage.cache_read_input_tokens, 0);
-    assert_eq!(usage.cache_creation_input_tokens, 2);
+    assert_eq!(usage.cache_creation_input_tokens, 0);
     assert_eq!(usage.output_tokens, 10);
     assert_eq!(bash.model.as_deref(), Some("qmodel-example"));
     assert_eq!(bash.usage_hash.as_deref(), Some("msg-1"));
@@ -368,11 +368,11 @@ fn qoder_estimated_usage_sums_split_records_and_prior_context() {
     let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).expect("parse");
     // Call 1: "hello" (5) is the prompt; the message id generated
     // "look" + "doing it" + the Read input JSON (4 + 8 + 12 = 24) across
-    // three records, closed by the usage-bearing last record. The first
-    // call writes its 1-token prompt to cache.
+    // three records, closed by the usage-bearing last record. First call:
+    // its 1-token prompt is uncached input.
     // Call 2 (3s later, inside the cache TTL): prompt is 5 + 24 + "ok" (2)
     // = 31 chars (7 tokens); the previous 1-token prompt is read from cache
-    // and the remaining 6 tokens are written; "done" is 4 chars.
+    // and the remaining 6 tokens are uncached input; "done" is 4 chars.
     assert_eq!(parsed.usage_events.len(), 2);
     let first = &parsed.usage_events[0];
     assert_eq!(
@@ -382,7 +382,7 @@ fn qoder_estimated_usage_sums_split_records_and_prior_context() {
             first.cache_creation_input_tokens,
             first.output_tokens
         ),
-        (0, 0, 1, 6),
+        (1, 0, 0, 6),
         "split records of one message id sum into one call"
     );
     assert_eq!(first.model, "qmodel-example");
@@ -396,7 +396,7 @@ fn qoder_estimated_usage_sums_split_records_and_prior_context() {
             second.cache_creation_input_tokens,
             second.output_tokens
         ),
-        (0, 1, 6, 1),
+        (6, 1, 0, 1),
         "the next call's prompt includes prior output and tool results, \
          and reads the previous prompt back from cache"
     );
@@ -415,7 +415,7 @@ fn qoder_estimated_usage_sums_split_records_and_prior_context() {
             u.cache_creation_input_tokens,
             u.output_tokens
         )),
-        Some((0, 0, 1, 6))
+        Some((1, 0, 0, 6))
     );
     let done = parsed
         .messages
@@ -429,7 +429,7 @@ fn qoder_estimated_usage_sums_split_records_and_prior_context() {
             u.cache_creation_input_tokens,
             u.output_tokens
         )),
-        Some((0, 1, 6, 1))
+        Some((6, 1, 0, 1))
     );
 
     // Authoritative totals come from the events, and per-model stats keep the
@@ -439,18 +439,18 @@ fn qoder_estimated_usage_sums_split_records_and_prior_context() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].model, "qmodel-example");
     assert_eq!(rows[0].turn_count, 2);
-    assert_eq!(rows[0].input_tokens, 0);
+    assert_eq!(rows[0].input_tokens, 7);
     assert_eq!(rows[0].cache_read_tokens, 1);
-    assert_eq!(rows[0].cache_write_tokens, 7);
+    assert_eq!(rows[0].cache_write_tokens, 0);
     assert_eq!(rows[0].output_tokens, 7);
     assert_eq!(
         rows[0].cost_usd, 0.0,
         "pseudonym model has no catalog price"
     );
     let loaded = crate::provider::LoadedSession::from_parsed(parsed);
-    assert_eq!(loaded.token_totals.input_tokens, 0);
+    assert_eq!(loaded.token_totals.input_tokens, 7);
     assert_eq!(loaded.token_totals.cache_read_tokens, 1);
-    assert_eq!(loaded.token_totals.cache_write_tokens, 7);
+    assert_eq!(loaded.token_totals.cache_write_tokens, 0);
     assert_eq!(loaded.token_totals.output_tokens, 7);
 }
 
@@ -480,14 +480,14 @@ fn qoder_token_estimate_restarts_context_at_compaction_boundary() {
     let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).expect("parse");
     assert_eq!(parsed.usage_events.len(), 2);
     // Call 1: prompt "1234567890" (10) + "a" (1) -> prompt (10)/4 = 2 tokens,
-    // written to cache; output 1.
+    // all uncached input; output 1.
     assert_eq!(
         (
+            parsed.usage_events[0].input_tokens,
             parsed.usage_events[0].cache_read_input_tokens,
-            parsed.usage_events[0].cache_creation_input_tokens,
             parsed.usage_events[0].output_tokens
         ),
-        (0, 2, 1)
+        (2, 0, 1)
     );
     // Call 2: the boundary restarted the context, so its prompt is only the
     // 20-char compaction summary that follows (5 tokens) and the cached
@@ -495,11 +495,11 @@ fn qoder_token_estimate_restarts_context_at_compaction_boundary() {
     // 2-token prompt would have been read from cache.
     assert_eq!(
         (
+            parsed.usage_events[1].input_tokens,
             parsed.usage_events[1].cache_read_input_tokens,
-            parsed.usage_events[1].cache_creation_input_tokens,
             parsed.usage_events[1].output_tokens
         ),
-        (0, 5, 1),
+        (5, 0, 1),
         "context and cached prefix before the compaction must not leak through"
     );
 }
@@ -529,23 +529,23 @@ fn qoder_estimate_cache_split_follows_the_prompt_cache_ttl() {
 
     let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).expect("parse");
     assert_eq!(parsed.usage_events.len(), 3);
-    // Call 1: 10-char prompt -> 2 tokens, written to cache.
+    // Call 1: 10-char prompt -> 2 uncached input tokens.
     // Call 2 (120s later, inside the 5-minute TTL): prompt is 11 + 15 + 1
-    // = 26 chars -> 6 tokens; 2 read from cache, 4 written.
+    // = 26 chars -> 6 tokens; 2 read from cache, 4 uncached input.
     // Call 3 (480s later, past the TTL): prompt is 27 + 1 = 28 chars -> 6
-    // tokens; the cache expired, so all 6 are written.
+    // tokens; the cache expired, so all 6 are uncached input.
     let splits: Vec<(u64, u64, u64)> = parsed
         .usage_events
         .iter()
         .map(|event| {
             (
+                event.input_tokens,
                 event.cache_read_input_tokens,
-                event.cache_creation_input_tokens,
                 event.output_tokens,
             )
         })
         .collect();
-    assert_eq!(splits, vec![(0, 2, 1), (2, 4, 1), (0, 6, 1)]);
+    assert_eq!(splits, vec![(2, 0, 1), (4, 2, 1), (6, 0, 1)]);
 }
 
 #[test]

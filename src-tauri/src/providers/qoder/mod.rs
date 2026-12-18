@@ -33,10 +33,12 @@
 //!   present). Per-call usage is estimated locally from the visible
 //!   transcript (chars/4, the Antigravity convention) and emitted as a usage
 //!   event plus a message-attached `token_usage`; the running context
-//!   restarts at each compaction boundary. The prompt is split the way
-//!   Anthropic bills the runtime's `cache_control: ephemeral` (5-minute TTL)
-//!   requests: a call inside the TTL reads the previous prompt from cache and
-//!   the rest is a cache write.
+//!   restarts at each compaction boundary. The prompt is split the way the
+//!   other providers report usage (uncached `input_tokens` vs
+//!   `cache_read_input_tokens`): a call inside the runtime's 5-minute
+//!   `cache_control: ephemeral` TTL reads the previous prompt from cache and
+//!   the new content counts as input; first calls, TTL expiry, and
+//!   compaction resets have no cached prefix.
 //!   `compact_boundary`'s `compactUsage` carries real tokens (a
 //!   cache-inclusive prompt total); the record names no model, so the event is
 //!   attributed to the model in effect for the session (`runtime-config.model`
@@ -80,7 +82,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "qoder"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("1")
+        Some("2")
     }
 }
 

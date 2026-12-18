@@ -231,11 +231,13 @@ fn qoder_inline_image_marker(item: &Value) -> Option<String> {
 ///
 /// Prompt caching: the runtime marks requests with Anthropic-style
 /// `cache_control: ephemeral` (5-minute TTL), so the prompt is split the way
-/// Anthropic bills it — a call within the TTL reads the previous call's
-/// prompt back from cache and the rest is a cache write (first call, gap
-/// past the TTL, or after a compaction reset the prefix). Real `compactUsage`
-/// records back this: reads of 99.3–99.9% of the prompt after gaps up to
-/// ~8 minutes, 1.9% after a ~58-minute idle gap.
+/// the rest of the app reports usage — a call within the TTL reads the
+/// previous call's prompt back from cache (`cache_read_input_tokens`) and
+/// the new content is `input_tokens` (uncached input); a call past the TTL,
+/// the first call, or a call after a compaction reset has no cached prefix
+/// and counts its whole prompt as input. Real `compactUsage` records back
+/// this: reads of 99.3–99.9% of the prompt after gaps up to ~8 minutes,
+/// 1.9% after a ~58-minute idle gap.
 #[derive(Default)]
 pub(super) struct QoderTokenEstimate {
     context_chars: usize,
@@ -299,9 +301,12 @@ impl QoderTokenEstimate {
         self.previous_prompt_tokens = prompt_tokens;
         self.previous_call_epoch = now;
         Some(TokenUsage {
-            input_tokens: 0,
+            // Uncached new input, matching how the other providers report
+            // `input_tokens` next to `cache_read_input_tokens`; Qoder records
+            // no cache-write accounting on estimated calls.
+            input_tokens: (prompt_tokens - cache_read) as u32,
             output_tokens,
-            cache_creation_input_tokens: (prompt_tokens - cache_read) as u32,
+            cache_creation_input_tokens: 0,
             cache_read_input_tokens: cache_read as u32,
         })
     }
