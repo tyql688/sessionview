@@ -27,11 +27,16 @@
 //! - `image` blocks carry their own `source` (`url` or `base64`), rendered
 //!   inline as `[Image: source: ...]`.
 //! - `system` records include `api_retry` retry diagnostics.
-//! - `message.usage` token counters are all zero and `credits` is a provider
-//!   billing unit, not USD. Per-call usage is therefore estimated locally
-//!   from the visible transcript (chars/4, the Antigravity convention) and
-//!   emitted as a usage event plus a message-attached `token_usage`; the
-//!   running context restarts at each compaction boundary.
+//! - `message.usage` token counters are all zero: Qoder's runtime receives
+//!   real counts but strips them before persisting (recorded counts appear
+//!   only when `QODER_EXPOSE_TOKEN_USAGE` is set, and are preferred when
+//!   present). Per-call usage is estimated locally from the visible
+//!   transcript (chars/4, the Antigravity convention) and emitted as a usage
+//!   event plus a message-attached `token_usage`; the running context
+//!   restarts at each compaction boundary. The prompt is split the way
+//!   Anthropic bills the runtime's `cache_control: ephemeral` (5-minute TTL)
+//!   requests: a call inside the TTL reads the previous prompt from cache and
+//!   the rest is a cache write.
 //!   `compact_boundary`'s `compactUsage` carries real tokens (a
 //!   cache-inclusive prompt total); the record names no model, so the event is
 //!   attributed to the model in effect for the session (`runtime-config.model`
@@ -73,6 +78,9 @@ impl crate::provider::ProviderDescriptor for Descriptor {
     }
     fn cli_command(&self) -> &'static str {
         "qoder"
+    }
+    fn parser_revision(&self) -> Option<&'static str> {
+        Some("1")
     }
 }
 

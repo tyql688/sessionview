@@ -523,35 +523,42 @@ pub(super) fn handle_assistant_message(
         }
     }
 
-    // Qoder's per-call token counters are zero; estimate them locally and
-    // emit an event per call (events are authoritative once non-empty, so
-    // the compaction usage written by `record_compaction_usage` needs the
-    // per-call remainder to cover the session).
-    let estimated_usage = if state.format == TranscriptFormat::Qoder {
+    // Qoder's per-call token counters are zero (the runtime strips recorded
+    // counts before writing the transcript), so estimate them locally —
+    // unless a transcript exposes recorded counts (e.g.
+    // `QODER_EXPOSE_TOKEN_USAGE`), which are preferred. Emit an event per
+    // call: events are authoritative once non-empty, so the compaction usage
+    // written by `record_compaction_usage` needs the per-call remainder to
+    // cover the session.
+    let recorded_usage = extract_token_usage(msg);
+    let turn_usage = if state.format == TranscriptFormat::Qoder {
         let closes_call = msg.get("usage").is_some_and(Value::is_object);
         let message_id = msg.get("id").and_then(Value::as_str);
-        let estimated = state
-            .qoder_estimate
-            .record_output(message_id, output_chars, closes_call);
-        if let Some(usage) = &estimated {
+        let estimated = state.qoder_estimate.record_output(
+            message_id,
+            output_chars,
+            closes_call,
+            timestamp.as_deref(),
+        );
+        let usage = recorded_usage.or(estimated);
+        if let Some(usage) = &usage {
             state.usage_events.push(UsageEvent {
                 timestamp: timestamp.clone().unwrap_or_default(),
                 model: per_message_model.clone().unwrap_or_default(),
                 turn_count: 1,
                 input_tokens: u64::from(usage.input_tokens),
                 output_tokens: u64::from(usage.output_tokens),
-                cache_read_input_tokens: 0,
-                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: u64::from(usage.cache_read_input_tokens),
+                cache_creation_input_tokens: u64::from(usage.cache_creation_input_tokens),
                 usage_hash: message_id.map(str::to_string),
                 cost_usd: None,
                 cost_is_estimate: false,
             });
         }
-        estimated
+        usage
     } else {
-        None
+        recorded_usage
     };
-    let turn_usage = extract_token_usage(msg).or(estimated_usage);
 
     // Attach token usage + dedup hash to the last assistant/tool message of this turn.
     attach_turn_usage(

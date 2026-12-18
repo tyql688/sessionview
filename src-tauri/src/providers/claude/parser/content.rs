@@ -218,19 +218,33 @@ fn qoder_inline_image_marker(item: &Value) -> Option<String> {
 
 /// Qoder only: local token estimation for a model call.
 ///
-/// Qoder writes its per-call `message.usage` token counters as zero — it
-/// records `credits` and `context_usage_ratio` instead — so usage is
-/// estimated from the visible transcript with the same chars/4 convention
-/// the Antigravity parser uses: input is the cumulative context seen before
-/// the call (restarting at each compaction boundary, which replaces the
-/// prompt with a summary), output is what the call generated (thinking,
-/// text, and tool-call arguments across the records sharing one message
-/// id). Hidden provider attachments and system prompts are not counted.
+/// Qoder writes its per-call `message.usage` token counters as zero: the
+/// runtime receives real counts (prompt-cache tokens included) but strips
+/// them before writing the transcript, keeping only `credits` and
+/// `context_usage_ratio` (the `lj()` sanitizer in the agent runtime). So
+/// usage is estimated from the visible transcript with the Antigravity
+/// chars/4 convention: the prompt is the cumulative context seen before the
+/// call (restarting at each compaction boundary, which replaces the prompt
+/// with a summary), output is what the call generated (thinking, text, and
+/// tool-call arguments across the records sharing one message id). Hidden
+/// provider attachments and system prompts are not counted.
+///
+/// Prompt caching: the runtime marks requests with Anthropic-style
+/// `cache_control: ephemeral` (5-minute TTL), so the prompt is split the way
+/// Anthropic bills it — a call within the TTL reads the previous call's
+/// prompt back from cache and the rest is a cache write (first call, gap
+/// past the TTL, or after a compaction reset the prefix). Real `compactUsage`
+/// records back this: reads of 99.3–99.9% of the prompt after gaps up to
+/// ~8 minutes, 1.9% after a ~58-minute idle gap.
 #[derive(Default)]
 pub(super) struct QoderTokenEstimate {
     context_chars: usize,
     turn_message_id: Option<String>,
     turn_chars: usize,
+    /// Estimated prompt tokens of the previous call and when it ran — the
+    /// cached prefix the next call can read within the cache TTL.
+    previous_prompt_tokens: u64,
+    previous_call_epoch: Option<i64>,
 }
 
 impl QoderTokenEstimate {
@@ -241,11 +255,13 @@ impl QoderTokenEstimate {
     }
 
     /// Compaction replaces the prompt with a summary; the running context
-    /// restarts from the summary turn that follows the boundary.
+    /// and the cached prefix restart from the summary turn that follows.
     pub(super) fn reset_context(&mut self) {
         self.context_chars = 0;
         self.turn_message_id = None;
         self.turn_chars = 0;
+        self.previous_prompt_tokens = 0;
+        self.previous_call_epoch = None;
     }
 
     /// Account one assistant record's generated characters. Qoder puts the
@@ -256,6 +272,7 @@ impl QoderTokenEstimate {
         message_id: Option<&str>,
         chars: usize,
         closes_call: bool,
+        timestamp: Option<&str>,
     ) -> Option<TokenUsage> {
         if self.turn_message_id.as_deref() != message_id {
             self.turn_message_id = message_id.map(str::to_string);
@@ -266,13 +283,26 @@ impl QoderTokenEstimate {
         if !closes_call {
             return None;
         }
-        let input_tokens = ((self.context_chars - self.turn_chars) / 4).max(1) as u32;
+        let prompt_tokens = ((self.context_chars - self.turn_chars) / 4).max(1) as u64;
         let output_tokens = (self.turn_chars / 4).max(1) as u32;
+        const CACHE_TTL_SECONDS: i64 = 5 * 60;
+        let now = timestamp.and_then(crate::provider::util::parse_rfc3339_epoch_seconds);
+        let cache_fresh = self
+            .previous_call_epoch
+            .zip(now)
+            .is_some_and(|(previous, now)| (0..=CACHE_TTL_SECONDS).contains(&(now - previous)));
+        let cache_read = if cache_fresh {
+            prompt_tokens.min(self.previous_prompt_tokens)
+        } else {
+            0
+        };
+        self.previous_prompt_tokens = prompt_tokens;
+        self.previous_call_epoch = now;
         Some(TokenUsage {
-            input_tokens,
+            input_tokens: 0,
             output_tokens,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: (prompt_tokens - cache_read) as u32,
+            cache_read_input_tokens: cache_read as u32,
         })
     }
 }
