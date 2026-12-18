@@ -74,6 +74,7 @@
   --mcode: #f23f5d;
   --copilot: #57666d;
   --commandcode: #424242;
+  --qoder: #7c3aed;
   --code-bg: #f1f4f8;
   --code-text: #24292e;
   --inline-code-bg: rgba(0, 0, 0, 0.06);
@@ -180,6 +181,7 @@
   --mcode: #ff7b93;
   --copilot: #a3b6bf;
   --commandcode: #fff;
+  --qoder: #a78bfa;
   --code-bg: #22272e;
   --code-text: #adbac7;
   --inline-code-bg: rgba(255, 255, 255, 0.1);

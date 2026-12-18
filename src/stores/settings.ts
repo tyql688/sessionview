@@ -36,6 +36,7 @@ const PROVIDER_FLAGS: Record<Provider, true> = {
   mcode: true,
   copilot: true,
   commandcode: true,
+  qoder: true,
 };
 const VALID_PROVIDERS = Object.keys(PROVIDER_FLAGS) as Provider[];
 

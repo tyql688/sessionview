@@ -11,3 +11,4 @@ pub mod kimi;
 pub mod mcode;
 pub mod opencode;
 pub mod pi;
+pub mod qoder;
