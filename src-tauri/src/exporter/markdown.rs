@@ -3,8 +3,8 @@ use std::path::Path;
 
 use anyhow::Context;
 
-use super::format::{aggregate_token_usage, fmt_tokens, format_epoch};
-use crate::models::{Message, MessageRole, SessionDetail};
+use super::format::{fmt_tokens, format_epoch};
+use crate::models::{Message, MessageRole, SessionDetail, TokenTotals, dedup_usage_messages};
 
 fn role_label(role: &MessageRole) -> &'static str {
     match role {
@@ -41,21 +41,36 @@ pub fn render(detail: &SessionDetail) -> String {
     out.push_str(&format!("- **Messages**: {}\n", detail.meta.message_count));
     out.push_str(&format!("- **Session ID**: {}\n", detail.meta.id));
 
-    // Token usage summary
-    let (total_input, total_output, total_cache_read, total_cache_write) =
-        aggregate_token_usage(&detail.messages);
-    if total_input > 0 || total_output > 0 {
+    // Event-based usage (including Qoder compactions) lives on the session.
+    let meta = &detail.meta;
+    let mut totals = TokenTotals {
+        input_tokens: meta.input_tokens,
+        output_tokens: meta.output_tokens,
+        cache_read_tokens: meta.cache_read_tokens,
+        cache_write_tokens: meta.cache_write_tokens,
+    };
+    if totals == TokenTotals::default() {
+        for message in dedup_usage_messages(&detail.messages) {
+            if let Some(usage) = &message.token_usage {
+                totals.add_usage(usage);
+            }
+        }
+    }
+    if totals != TokenTotals::default() {
         out.push('\n');
         out.push_str("### Token Usage\n\n");
         out.push_str("| Input | Output | Cache Read | Cache Write | Total |\n");
         out.push_str("| ---: | ---: | ---: | ---: | ---: |\n");
-        let total = total_input + total_output;
+        let total = totals.input_tokens
+            + totals.output_tokens
+            + totals.cache_read_tokens
+            + totals.cache_write_tokens;
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
-            fmt_tokens(total_input),
-            fmt_tokens(total_output),
-            fmt_tokens(total_cache_read),
-            fmt_tokens(total_cache_write),
+            fmt_tokens(totals.input_tokens),
+            fmt_tokens(totals.output_tokens),
+            fmt_tokens(totals.cache_read_tokens),
+            fmt_tokens(totals.cache_write_tokens),
             fmt_tokens(total),
         ));
     }
@@ -190,9 +205,9 @@ mod tests {
         assert!(out.contains("| Input | Output | Cache Read | Cache Write | Total |"));
         // Aggregation: input 1500 → "1.5k", output 1000 → "1.0k",
         // cache_read 2_000_000 → "2.0M", cache_write 500 → "500",
-        // total = input+output = 2500 → "2.5k". fmt_tokens compacts each.
+        // total = 2_003_000 → "2.0M" across all four disjoint counters.
         assert!(
-            out.contains("| 1.5k | 1.0k | 2.0M | 500 | 2.5k |"),
+            out.contains("| 1.5k | 1.0k | 2.0M | 500 | 2.0M |"),
             "token row missing/incorrect in:\n{out}"
         );
     }
