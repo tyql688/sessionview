@@ -27,7 +27,7 @@ pub(crate) mod usage;
 pub(crate) struct Descriptor;
 impl crate::provider::ProviderDescriptor for Descriptor {
     fn resume_command(&self, session_id: &str, _variant_name: Option<&str>) -> Option<String> {
-        Some(format!("qoder --resume {session_id}"))
+        Some(default_resume_command(session_id))
     }
     fn display_key(&self, _variant_name: Option<&str>) -> String {
         "qoder".into()
@@ -71,36 +71,45 @@ fn resolve_config_dir(
     Some(base.join(".qoder"))
 }
 
-/// Only the primary profile belongs to the installed desktop app. A CLI
-/// started in a fresh terminal must also be able to find an extra home.
-#[cfg(target_os = "macos")]
-pub(crate) fn resume_on_mac(id: &str, source: &Path, command: &mut String) -> Option<String> {
-    let home = dirs::home_dir()?;
-    let primary = default_config_dir()?;
-    let installed = Path::new("/Applications/Qoder.app").is_dir()
-        || home.join("Applications/Qoder.app").is_dir();
-    mac_target(id, source, &primary, &home, installed, command)
+pub(crate) fn config_for_source(source: &Path) -> Option<&Path> {
+    let projects = source.parent()?.parent()?;
+    projects.parent().filter(|_| projects.ends_with("projects"))
 }
 
-#[cfg(target_os = "macos")]
-fn mac_target(
-    id: &str,
-    source: &Path,
-    primary: &Path,
-    home: &Path,
-    installed: bool,
-    command: &mut String,
-) -> Option<String> {
-    let projects = source.parent()?.parent()?;
-    if !projects.ends_with("projects") {
-        return None;
+fn default_resume_command(id: &str) -> String {
+    format!("qoder --resume {id}")
+}
+
+/// A fresh terminal need not inherit SessionView's Qoder environment.
+pub(crate) fn cli_command(id: &str, config: &Path) -> anyhow::Result<String> {
+    use anyhow::Context;
+    if dirs::home_dir().is_some_and(|home| config == home.join(".qoder")) {
+        return Ok(default_resume_command(id));
     }
-    let config = projects.parent()?;
-    if config != home.join(".qoder") {
-        let path = crate::services::terminal::shell_escape(config.to_str()?);
-        *command = format!("qoder --config-dir {path} --resume {id}");
+    let path = config.to_str().context("Qoder config path is not UTF-8")?;
+    #[cfg(not(windows))]
+    let quoted = crate::services::terminal::shell_escape(path);
+    #[cfg(windows)]
+    let quoted = windows_config_arg(path)?;
+    Ok(format!("qoder --config-dir {quoted} --resume {id}"))
+}
+
+#[cfg(any(windows, test))]
+fn windows_config_arg(path: &str) -> anyhow::Result<String> {
+    // The copied command must survive both cmd.exe and PowerShell expansion.
+    anyhow::ensure!(
+        !path.contains(['"', '\r', '\n', '%', '!', '$', '`']),
+        "Qoder config path cannot be quoted for both cmd.exe and PowerShell"
+    );
+    Ok(format!("\"{path}\""))
+}
+
+#[cfg(any(target_os = "macos", all(windows, feature = "gui")))]
+pub(crate) fn desktop_task(id: &str, config: &Path) -> anyhow::Result<bool> {
+    if default_config_dir().as_deref() != Some(config) {
+        return Ok(false);
     }
-    (installed && config == primary).then(|| format!("qoder://chat/open?sessionId={id}"))
+    desktop::has_task(config, id)
 }
 
 /// A title can change independently of the transcript's size and timestamp.

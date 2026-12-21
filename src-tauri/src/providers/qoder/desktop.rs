@@ -35,6 +35,18 @@ fn database(config: &Path) -> Result<Option<Connection>> {
     Ok(None)
 }
 
+#[cfg(any(target_os = "macos", all(windows, feature = "gui"), test))]
+pub(super) fn has_task(config: &Path, id: &str) -> Result<bool> {
+    let Some(conn) = database(config)? else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE session_id = ?1 AND deleted_at IS NULL)",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn titles(projects: &Path) -> Result<HashMap<String, String>> {
     let Some(config) = projects.parent() else {
         return Ok(HashMap::new());

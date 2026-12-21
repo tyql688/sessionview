@@ -270,6 +270,8 @@ fn check_desktop_task(layout: &str) {
     )
     .unwrap();
     assert!(provider.scan_incremental(&known).unwrap().parsed.is_empty());
+    let config = projects.parent().unwrap();
+    assert!(!super::desktop::has_task(config, SESSION_ID).unwrap());
     for title in ["任务一", "任务二", "   "] {
         db.execute(
             "INSERT OR REPLACE INTO chat_sessions VALUES (?1, ?2, NULL)",
@@ -278,6 +280,7 @@ fn check_desktop_task(layout: &str) {
         .unwrap();
         let changed = provider.scan_incremental(&known).unwrap().parsed;
         assert_eq!(changed.len(), 1);
+        assert!(super::desktop::has_task(config, SESSION_ID).unwrap());
         let expected = if title.trim().is_empty() {
             "Hello Qoder"
         } else {
@@ -291,6 +294,13 @@ fn check_desktop_task(layout: &str) {
         known = known_sources(&changed);
         assert!(provider.scan_incremental(&known).unwrap().parsed.is_empty());
     }
+    db.execute(
+        "UPDATE chat_sessions SET deleted_at=1 WHERE session_id=?1",
+        [SESSION_ID],
+    )
+    .unwrap();
+    assert!(!super::desktop::has_task(config, SESSION_ID).unwrap());
+    assert!(!super::desktop::has_task(&home.path().join("cli"), "other").unwrap());
 }
 
 #[test]
@@ -368,21 +378,26 @@ fn load_messages_rejects_mismatched_or_missing_sources() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn mac_resume_routes_the_primary_profile_and_quotes_extra_homes() {
-    let home = Path::new("/tmp/demo");
-    let primary = home.join(".qoder");
-    let root = primary.join("projects/work/task.jsonl");
-    let mut command = "qoder --resume task".to_owned();
-    let url = super::mac_target("task", &root, &primary, home, true, &mut command);
-    assert_eq!(url.as_deref(), Some("qoder://chat/open?sessionId=task"));
-    assert_eq!(command, "qoder --resume task");
-    assert!(super::mac_target("task", &root, &primary, home, false, &mut command).is_none());
-    let extra = Path::new("/tmp/other user's/.qoder/projects/work/task.jsonl");
-    assert!(super::mac_target("task", extra, &primary, home, true, &mut command).is_none());
+fn resume_uses_the_profile_of_the_indexed_project() {
+    let primary = dirs::home_dir().unwrap().join(".qoder");
+    let path = primary.join("projects/work/task.jsonl");
+    let config = super::config_for_source(&path).unwrap();
     assert_eq!(
-        command,
+        super::cli_command("task", config).unwrap(),
+        "qoder --resume task"
+    );
+    assert!(super::config_for_source(Path::new("/other/task.jsonl")).is_none());
+    #[cfg(not(windows))]
+    assert_eq!(
+        super::cli_command("task", Path::new("/tmp/other user's/.qoder")).unwrap(),
         r"qoder --config-dir '/tmp/other user'\''s/.qoder' --resume task"
     );
+    assert_eq!(
+        super::windows_config_arg(r"C:\用户\Work Tree\.qoder").unwrap(),
+        r#""C:\用户\Work Tree\.qoder""#
+    );
+    for invalid in [r"C:\%TMP%", r"C:\$(Get-Date)", "line\nbreak", "bad\"path"] {
+        assert!(super::windows_config_arg(invalid).is_err());
+    }
 }

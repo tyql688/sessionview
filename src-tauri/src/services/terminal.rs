@@ -54,15 +54,36 @@ pub(crate) fn launch_terminal(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn open_qoder(url: &str) -> anyhow::Result<()> {
+pub(crate) fn open_qoder(id: &str) -> anyhow::Result<bool> {
+    if !std::path::Path::new("/Applications/Qoder.app").is_dir()
+        && !dirs::home_dir().is_some_and(|home| home.join("Applications/Qoder.app").is_dir())
+    {
+        return Ok(false);
+    }
+    let url = format!("qoder://chat/open?sessionId={id}");
     let status = Command::new("/usr/bin/open")
-        .args(["-b", "com.qoder.app", url])
+        .args(["-b", "com.qoder.app", &url])
         .status()
         .context("Failed to open Qoder for macOS")?;
     if !status.success() {
         anyhow::bail!("Qoder could not open the requested session");
     }
-    Ok(())
+    Ok(true)
+}
+
+#[cfg(all(windows, feature = "gui"))]
+pub(crate) fn open_qoder(id: &str) -> anyhow::Result<bool> {
+    const ERROR_NO_ASSOCIATION: i32 = 1155;
+    let url = format!("qoder://chat/open?sessionId={id}");
+    match tauri_plugin_opener::open_url(url, None::<&str>) {
+        Ok(()) => Ok(true),
+        Err(tauri_plugin_opener::Error::Io(error))
+            if error.raw_os_error() == Some(ERROR_NO_ASSOCIATION) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error).context("Failed to open Qoder for Windows"),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -300,7 +321,7 @@ fn build_shell_command(command: &str, cwd: Option<&str>) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 pub(crate) fn shell_escape(value: &str) -> String {
     // Single-quote wrapping is the POSIX-safe approach: only ' needs escaping
     let escaped = value.replace('\'', "'\\''");
