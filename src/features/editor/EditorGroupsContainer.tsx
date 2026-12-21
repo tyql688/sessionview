@@ -1,4 +1,4 @@
-import { type DragEvent as ReactDragEvent, Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type DragEvent as ReactDragEvent, Fragment, useEffect, useLayoutEffect, useState } from "react";
 import type { SessionMeta, SessionRef, TreeNode } from "@/lib/types";
 import { getChildSessionCounts, invokeWithFallback, listRecentSessions } from "@/lib/tauri";
 import { isPathBlocked } from "@/stores/settings";
@@ -25,7 +25,7 @@ export function EditorGroupsContainer(props: {
   onCloseTabsToRight: (fromId: string) => void;
   onSplitToRight: (sessionId: string) => void;
   onPinTab: (sessionId: string) => void;
-  tree: TreeNode[];
+  tree: TreeNode[] | null;
   onOpenSession: (session: SessionRef) => void;
 }) {
   const { t } = useI18n();
@@ -43,7 +43,6 @@ export function EditorGroupsContainer(props: {
   useLayoutEffect(() => {
     if (isCompact && groupCount > 1) mergeAllGroups();
   }, [isCompact, groupCount]);
-  const [recentVersion, setRecentVersion] = useState(0);
   const [recentSessions, setRecentSessions] = useState<SessionMeta[] | undefined>(undefined);
   const [recentSessionsLoading, setRecentSessionsLoading] = useState(true);
   const [recentSessionsErrorRaw, setRecentSessionsErrorRaw] = useState<unknown>(null);
@@ -56,6 +55,7 @@ export function EditorGroupsContainer(props: {
   const RECENT_FETCH_OVERSAMPLE = 100;
 
   useEffect(() => {
+    if (props.tree === null) return;
     let cancelled = false;
     setRecentSessionsLoading(true);
     setRecentSessionsErrorRaw(null);
@@ -75,7 +75,7 @@ export function EditorGroupsContainer(props: {
     return () => {
       cancelled = true;
     };
-  }, [recentVersion]);
+  }, [props.tree]);
 
   const recentSessionsError = recentSessionsErrorRaw ? errorMessage(recentSessionsErrorRaw) : null;
 
@@ -97,17 +97,6 @@ export function EditorGroupsContainer(props: {
       cancelled = true;
     };
   }, [recentSessions]);
-
-  // Skip the initial run and only bump the recent-sessions version when the
-  // tree actually changes.
-  const treeMounted = useRef(false);
-  useEffect(() => {
-    if (!treeMounted.current) {
-      treeMounted.current = true;
-      return;
-    }
-    setRecentVersion((version) => version + 1);
-  }, [props.tree]);
 
   function handleResize(leftIdx: number, deltaX: number) {
     const gs = getGroups();

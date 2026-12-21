@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { listenBackendEvent, type UnlistenFn } from "@/lib/backend-events";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -224,9 +224,6 @@ export default function App() {
   }, [autoIndexInterval, initialIndexReady, lastScanTime]);
 
   useEffect(() => {
-    const sync = syncRef.current;
-    if (!sync) return;
-
     let disposed = false;
     let unlistenMaintenance: UnlistenFn | undefined;
     let unlistenResized: UnlistenFn | undefined;
@@ -298,7 +295,6 @@ export default function App() {
     void sync.coldStart().finally(() => {
       if (!disposed) {
         setInitialIndexReady(true);
-        void refreshStatusBarStats();
       }
     });
     // Warm the markdown engine while the shell is idle,
@@ -380,9 +376,7 @@ export default function App() {
 
         if (payload.phase === "finished") {
           setIsMaintenanceRunning(false);
-          // sync non-null (guarded at effect top); assertion needed inside this
-          // event-listener callback where TS drops the guard's narrowing.
-          void sync!.refreshTree();
+          void sync.refreshAfterMaintenance();
           void loadProviderSnapshots(true);
           if (autoIndexActiveRef.current && payload.job === "rebuild_index") {
             autoIndexActiveRef.current = false;
@@ -408,9 +402,12 @@ export default function App() {
       cancelWarmup();
       if (updateTimer !== null) clearTimeout(updateTimer);
     };
-  }, []);
+  }, [sync]);
 
-  const filteredTree = tree.filter((node) => !disabledProviders.includes(node.id as Provider));
+  const filteredTree = useMemo(
+    () => tree.filter((node) => !disabledProviders.includes(node.id as Provider)),
+    [tree, disabledProviders],
+  );
   const showExplorer = activeView !== "settings" && activeView !== "usage" && activeView !== "folderAnalytics";
   const showExplorerTree =
     !sidebarCollapsed &&
@@ -564,7 +561,7 @@ export default function App() {
                 onCloseTabsToRight={closeTabsToRight}
                 onSplitToRight={splitToRight}
                 onPinTab={pinTab}
-                tree={filteredTree}
+                tree={isLoading && tree.length === 0 ? null : filteredTree}
                 onOpenSession={handleOpenSession}
               />
             )}
