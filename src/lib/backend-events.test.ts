@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const listen = vi.hoisted(() => vi.fn());
 
@@ -47,10 +47,7 @@ describe("backend event helpers", () => {
       await Promise.resolve();
 
       expect(rawUnlisten).toHaveBeenCalledTimes(1);
-      expect(warn).toHaveBeenCalledWith(
-        "Failed to unlisten backend event maintenance-status:",
-        unlistenError,
-      );
+      expect(warn).toHaveBeenCalledWith("Failed to unlisten backend event maintenance-status:", unlistenError);
     } finally {
       warn.mockRestore();
     }
@@ -91,39 +88,102 @@ describe("backend event helpers", () => {
 });
 
 describe("headless event stream", () => {
-  it.each(["reload", "closed", "retry"])("reports only live connection failures during %s", async (scenario) => {
+  const sources: MockSource[] = [];
+  class MockSource extends EventTarget {
+    static CLOSED = 2;
+    readyState = 0;
+    onerror?: () => void;
+    close = vi.fn(() => {
+      this.readyState = MockSource.CLOSED;
+    });
+    constructor() {
+      super();
+      sources.push(this);
+    }
+    emitStatus() {
+      this.dispatchEvent(new MessageEvent("maintenance-status", { data: '{"phase":"finished"}' }));
+    }
+  }
+
+  beforeEach(() => {
     vi.resetModules();
     vi.doMock("@/lib/runtime", () => ({ isTauriRuntime: false, withBackendToken: (path: string) => path }));
     vi.useFakeTimers();
     vi.stubGlobal("window", Object.assign(new EventTarget(), { setTimeout, clearTimeout }));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const close = vi.fn();
-    let source: MockSource;
-    class MockSource extends EventTarget {
-      static CLOSED = 2;
-      readyState = scenario === "retry" ? 0 : MockSource.CLOSED;
-      close = close;
-      onerror?: () => void;
-      constructor() {
-        super();
-        source = this;
-      }
-    }
     vi.stubGlobal("EventSource", MockSource);
-    try {
-      const { listenBackendEvent } = await import("@/lib/backend-events");
-      const unlisten = await listenBackendEvent("maintenance-status", vi.fn());
-      source!.onerror?.();
-      if (scenario === "reload") window.dispatchEvent(new Event("pagehide"));
-      vi.runAllTimers();
-      expect(warn).toHaveBeenCalledTimes(scenario === "reload" ? 0 : 1);
-      expect(close).toHaveBeenCalledTimes(scenario === "reload" ? 1 : 0);
-      unlisten();
-    } finally {
-      warn.mockRestore();
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-      vi.doUnmock("@/lib/runtime");
-    }
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    sources.length = 0;
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.doUnmock("@/lib/runtime");
+  });
+
+  it.each(["reload", "closed", "retry"])("reports only live connection failures during %s", async (scenario) => {
+    const { listenBackendEvent } = await import("@/lib/backend-events");
+    const unlisten = await listenBackendEvent("maintenance-status", vi.fn());
+    const source = sources[0];
+    if (scenario !== "retry") source.readyState = MockSource.CLOSED;
+    source.onerror?.();
+    if (scenario === "reload") window.dispatchEvent(new Event("pagehide"));
+    vi.runAllTimers();
+    expect(console.warn).toHaveBeenCalledTimes(scenario === "reload" ? 0 : 1);
+    expect(source.close).toHaveBeenCalledTimes(scenario === "reload" ? 1 : 0);
+    unlisten();
+  });
+
+  it("keeps subscribers on native retry and restores them after a terminal disconnect", async () => {
+    const { listenBackendEvent } = await import("@/lib/backend-events");
+    const first = vi.fn();
+    const second = vi.fn();
+    const offFirst = await listenBackendEvent("maintenance-status", first);
+    sources[0].onerror?.();
+    const offTemporary = await listenBackendEvent("maintenance-status", vi.fn());
+    expect(sources).toHaveLength(1);
+    offTemporary();
+    sources[0].readyState = MockSource.CLOSED;
+    sources[0].onerror?.();
+    vi.runAllTimers();
+    const offSecond = await listenBackendEvent("maintenance-status", second);
+    expect(sources).toHaveLength(2);
+    sources[1].emitStatus();
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).toHaveBeenCalledOnce();
+    offFirst();
+    offFirst();
+    sources[1].emitStatus();
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).toHaveBeenCalledTimes(2);
+    expect(sources[1].close).not.toHaveBeenCalled();
+    offSecond();
+    expect(sources[1].close).toHaveBeenCalledOnce();
+  });
+
+  it("restores a cached page once and leaves a disposed page disconnected", async () => {
+    const { listenBackendEvent } = await import("@/lib/backend-events");
+    const handler = vi.fn();
+    const unlisten = await listenBackendEvent("maintenance-status", handler);
+    const hide = () => window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    const restore = () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    hide();
+    restore();
+    expect(sources).toHaveLength(1);
+    expect(sources[0].close).not.toHaveBeenCalled();
+    sources[0].readyState = MockSource.CLOSED;
+    sources[0].onerror?.();
+    hide();
+    vi.runAllTimers();
+    restore();
+    restore();
+    expect(sources).toHaveLength(2);
+    sources[1].emitStatus();
+    expect(handler).toHaveBeenCalledOnce();
+    expect(console.warn).not.toHaveBeenCalled();
+    unlisten();
+    restore();
+    expect(sources).toHaveLength(2);
   });
 });
