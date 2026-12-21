@@ -12,6 +12,62 @@ use sessionview_lib::providers::codex::CodexProvider;
 use sessionview_lib::services::events::NullEventBus;
 
 #[test]
+fn appended_usage_is_visible_before_the_next_index_pass() {
+    let id = "11111111-1111-4111-a111-111111111111";
+    let rollout = include_str!(
+        "fixtures/codex_accounting/sessions/rollout-2026-09-01T00-00-00-11111111-1111-4111-a111-111111111111.jsonl"
+    );
+    let home = tempfile::TempDir::new().unwrap();
+    let dir = home.path().join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("rollout-2026-09-01T00-00-00-{id}.jsonl"));
+    fs::write(
+        &path,
+        rollout.lines().take(6).collect::<Vec<_>>().join("\n"),
+    )
+    .unwrap();
+    let mut state = sessionview_lib::build_app_state(home.path(), Arc::new(NullEventBus)).unwrap();
+    state.indexer = Indexer::new(
+        Arc::clone(&state.db),
+        vec![Box::new(CodexProvider::with_home(home.path().to_owned()))],
+        home.path().to_owned(),
+    );
+    assert_eq!(state.indexer.reindex().unwrap(), 1);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let detail = || {
+        rt.block_on(sessionview_lib::commands::get_session_detail(
+            id.into(),
+            None,
+            state.clone(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(detail().meta.input_tokens, 50);
+
+    // The second response adds usage without changing the visible message count.
+    fs::write(&path, rollout).unwrap();
+    let open = rt
+        .block_on(sessionview_lib::commands::get_session_open_window(
+            id.into(),
+            -1,
+            1,
+            None,
+            None,
+            state.clone(),
+        ))
+        .unwrap();
+    assert_eq!(open.window.token_totals.input_tokens, 100);
+    let exported =
+        sessionview_lib::command_test_helpers::get_session_detail(&state.db, id).unwrap();
+    for meta in [open.meta, detail().meta, exported.meta] {
+        assert_eq!(meta.input_tokens, 100);
+        assert_eq!(meta.file_size_bytes, rollout.len() as u64);
+    }
+    assert_eq!(state.indexer.reindex().unwrap(), 1);
+    assert_eq!(detail().meta.input_tokens, 100);
+}
+
+#[test]
 fn codex_accounting_fixture_reconciles_scan_load_stats_and_incremental_reads() {
     check_accounting_fixture(false);
 }

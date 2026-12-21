@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +66,15 @@ pub struct SessionMeta {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+}
+
+impl SessionMeta {
+    pub(crate) fn claude_parent_id(&self) -> Option<&str> {
+        match self.provider {
+            Provider::Claude | Provider::CcMirror => self.parent_id.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -288,9 +297,21 @@ impl Message {
 }
 
 pub fn token_totals_from_messages(messages: &[Message]) -> TokenTotals {
+    token_totals_excluding(messages, &HashSet::new())
+}
+
+pub(crate) fn token_totals_excluding(
+    messages: &[Message],
+    excluded: &HashSet<&str>,
+) -> TokenTotals {
     let mut totals = TokenTotals::default();
     for message in dedup_usage_messages(messages) {
-        if !message_counts_for_usage(message) {
+        if !message_counts_for_usage(message)
+            || message
+                .usage_hash
+                .as_deref()
+                .is_some_and(|hash| excluded.contains(hash))
+        {
             continue;
         }
         if let Some(usage) = &message.token_usage {

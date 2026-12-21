@@ -45,7 +45,7 @@ pub fn render(detail: &SessionDetail) -> String {
         cache_read_tokens: meta.cache_read_tokens,
         cache_write_tokens: meta.cache_write_tokens,
     };
-    if totals == TokenTotals::default() {
+    if totals == TokenTotals::default() && meta.claude_parent_id().is_none() {
         for message in dedup_usage_messages(&detail.messages) {
             if let Some(usage) = &message.token_usage {
                 totals.add_usage(usage);

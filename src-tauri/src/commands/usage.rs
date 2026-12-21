@@ -399,9 +399,9 @@ fn build_project_tool_usage(
         })?;
     for session_id in &missing_tool_stats {
         let meta = load_session_meta(&state.db, session_id).map_err(anyhow::Error::msg)?;
-        let (messages, _, _) = load_messages_cached(state, &meta)
+        let read = load_messages_cached(state, &meta)
             .with_context(|| format!("failed to load messages for session {session_id}"))?;
-        let tool_stats = build_tool_stats(&messages);
+        let tool_stats = build_tool_stats(&read.messages);
         state
             .db
             .replace_tool_stats(session_id, &tool_stats)

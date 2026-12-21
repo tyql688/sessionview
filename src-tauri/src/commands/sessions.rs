@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
@@ -107,19 +108,12 @@ pub async fn get_session_detail(
             seq: request_seq,
         };
         with_load_guard(&state, &session_id, &source_path, request, |_flag| {
-            let (messages, parse_warning_count, token_totals) =
-                load_messages_cached(&state, &meta)?;
-            if load_cancel::is_canceled() {
-                return Err(canceled_error());
-            }
             let mut meta = meta;
-            let token_totals =
-                indexed_or_loaded_token_totals(&state.db, &session_id, token_totals)?;
-            apply_token_totals(&mut meta, token_totals);
+            let read = load_session_view(&state, &mut meta)?;
             Ok(SessionDetail {
                 meta,
-                messages: (*messages).clone(),
-                parse_warning_count,
+                messages: (*read.messages).clone(),
+                parse_warning_count: read.parse_warning_count,
             })
         })
     })
@@ -169,18 +163,11 @@ pub async fn get_session_open_window(
                     return Ok(SessionOpenWindow { meta, window });
                 }
 
-                let (messages, parse_warning_count, token_totals) =
-                    load_messages_cached(&state, &meta)?;
-                if load_cancel::is_canceled() {
-                    return Err(canceled_error());
-                }
-                let token_totals =
-                    indexed_or_loaded_token_totals(&state.db, &session_id, token_totals)?;
-                apply_token_totals(&mut meta, token_totals);
+                let read = load_session_view(&state, &mut meta)?;
                 let window = build_session_messages_window(
-                    messages.as_ref(),
-                    parse_warning_count,
-                    token_totals,
+                    &read.messages,
+                    read.parse_warning_count,
+                    read.token_totals,
                     offset,
                     limit,
                 );
@@ -200,7 +187,7 @@ pub async fn get_session_messages_window(
     state: AppState,
 ) -> CommandResult<SessionMessagesWindow> {
     super::blocking(move || -> anyhow::Result<SessionMessagesWindow> {
-        let meta = load_session_meta(&state.db, &session_id).map_err(anyhow::Error::msg)?;
+        let mut meta = load_session_meta(&state.db, &session_id).map_err(anyhow::Error::msg)?;
         let source_path = meta.source_path.clone();
         with_load_guard(
             &state,
@@ -221,17 +208,11 @@ pub async fn get_session_messages_window(
                     return Ok(window);
                 }
 
-                let (messages, parse_warning_count, token_totals) =
-                    load_messages_cached(&state, &meta)?;
-                if load_cancel::is_canceled() {
-                    return Err(canceled_error());
-                }
-                let token_totals =
-                    indexed_or_loaded_token_totals(&state.db, &session_id, token_totals)?;
+                let read = load_session_view(&state, &mut meta)?;
                 Ok(build_session_messages_window(
-                    messages.as_ref(),
-                    parse_warning_count,
-                    token_totals,
+                    &read.messages,
+                    read.parse_warning_count,
+                    read.token_totals,
                     offset,
                     limit,
                 ))
@@ -261,7 +242,7 @@ pub async fn get_session_turn_outline(
             seq: request_seq,
         };
         with_load_guard(&state, &outline_guard_key, &source_path, request, |_flag| {
-            let (messages, _, _) = load_messages_cached(&state, &meta)?;
+            let messages = load_messages_cached(&state, &meta)?.messages;
             if load_cancel::is_canceled() {
                 return Err(canceled_error());
             }
@@ -282,7 +263,7 @@ pub async fn get_session_search_text(
 ) -> CommandResult<SessionSearchText> {
     super::blocking(move || -> anyhow::Result<SessionSearchText> {
         let meta = load_session_meta(&state.db, &session_id).map_err(anyhow::Error::msg)?;
-        let (messages, _, _) = load_messages_cached(&state, &meta)?;
+        let messages = load_messages_cached(&state, &meta)?.messages;
         Ok(build_session_search_text(messages.as_ref()))
     })
     .await
@@ -435,13 +416,37 @@ pub async fn is_favorite(session_id: String, state: AppState) -> CommandResult<b
 }
 
 pub(crate) fn load_detail(session_id: &str, db: &Database) -> anyhow::Result<SessionDetail> {
-    let meta = load_session_meta(db, session_id).map_err(anyhow::Error::msg)?;
+    let mut meta = load_session_meta(db, session_id).map_err(anyhow::Error::msg)?;
+    let size = std::fs::metadata(&meta.source_path).map_or(meta.file_size_bytes, |file| file.len());
     let loaded = load_messages_from_provider(db, &meta.provider, session_id, &meta.source_path)?;
+    reconcile_loaded_usage(db, &mut meta, size, &loaded.messages, loaded.token_totals)?;
     Ok(SessionDetail {
         meta,
         messages: loaded.messages,
         parse_warning_count: loaded.parse_warning_count,
     })
+}
+
+pub(super) struct SessionRead {
+    pub(super) messages: Arc<Vec<Message>>,
+    parse_warning_count: u32,
+    token_totals: TokenTotals,
+    size: u64,
+}
+
+fn load_session_view(state: &AppState, meta: &mut SessionMeta) -> anyhow::Result<SessionRead> {
+    let mut read = load_messages_cached(state, meta)?;
+    if load_cancel::is_canceled() {
+        return Err(canceled_error());
+    }
+    read.token_totals = reconcile_loaded_usage(
+        &state.db,
+        meta,
+        read.size,
+        &read.messages,
+        read.token_totals,
+    )?;
+    Ok(read)
 }
 
 /// Load messages either from the in-memory cache or by re-parsing the
@@ -453,10 +458,10 @@ pub(crate) fn load_detail(session_id: &str, db: &Database) -> anyhow::Result<Ses
 /// the parser may bail out mid-line-loop and return an empty/partial
 /// result, which we surface here as `canceled_error()` so callers can
 /// distinguish "user navigated away" from a real parse failure.
-pub(crate) fn load_messages_cached(
+pub(super) fn load_messages_cached(
     state: &AppState,
     meta: &SessionMeta,
-) -> anyhow::Result<(Arc<Vec<Message>>, u32, TokenTotals)> {
+) -> anyhow::Result<SessionRead> {
     if load_cancel::is_canceled() {
         return Err(canceled_error());
     }
@@ -468,22 +473,28 @@ pub(crate) fn load_messages_cached(
             &meta.id,
             &meta.source_path,
         )?;
-        return Ok((
-            Arc::new(loaded.messages),
-            loaded.parse_warning_count,
-            loaded.token_totals,
-        ));
+        return Ok(SessionRead {
+            messages: Arc::new(loaded.messages),
+            parse_warning_count: loaded.parse_warning_count,
+            token_totals: loaded.token_totals,
+            size: meta.file_size_bytes,
+        });
     }
 
-    let mtime = std::fs::metadata(&meta.source_path)
-        .ok()
-        .and_then(|m| m.modified().ok());
+    let source = std::fs::metadata(&meta.source_path).ok();
+    let mtime = source.as_ref().and_then(|m| m.modified().ok());
+    let size = source
+        .as_ref()
+        .map_or(meta.file_size_bytes, std::fs::Metadata::len);
 
     let cached = state
         .session_cache
-        .get_or_load(&session_cache_key(meta), &meta.source_path, mtime, || {
-            load_messages_from_provider(&state.db, &meta.provider, &meta.id, &meta.source_path)
-        })
+        .get_or_load(
+            &session_cache_key(meta, size),
+            &meta.source_path,
+            mtime,
+            || load_messages_from_provider(&state.db, &meta.provider, &meta.id, &meta.source_path),
+        )
         .map_err(|error| {
             if load_cancel::is_canceled() {
                 canceled_error()
@@ -491,15 +502,73 @@ pub(crate) fn load_messages_cached(
                 error
             }
         })?;
-    Ok((
-        cached.messages,
-        cached.parse_warning_count,
-        cached.token_totals,
-    ))
+    Ok(SessionRead {
+        messages: cached.messages,
+        parse_warning_count: cached.parse_warning_count,
+        token_totals: cached.token_totals,
+        size,
+    })
 }
 
-pub(super) fn session_cache_key(meta: &SessionMeta) -> String {
-    format!("{}:{}:{}", meta.provider.key(), meta.id, meta.source_path)
+pub(super) fn session_cache_key(meta: &SessionMeta, size: u64) -> String {
+    format!(
+        "{}:{}:{size}:{}",
+        meta.provider.key(),
+        meta.id,
+        meta.source_path
+    )
+}
+
+/// An active transcript can grow between index passes, even when only usage
+/// records were appended. Keep the deduplicated index totals for the indexed
+/// snapshot and use the full parse for a newer one.
+fn reconcile_loaded_usage(
+    db: &Database,
+    meta: &mut SessionMeta,
+    size: u64,
+    messages: &[Message],
+    loaded: TokenTotals,
+) -> anyhow::Result<TokenTotals> {
+    let changed = matches!(
+        meta.provider,
+        Provider::Claude | Provider::CcMirror | Provider::Codex | Provider::Qoder
+    ) && (messages.len() != meta.message_count as usize
+        || size != meta.file_size_bytes);
+    let totals = if changed {
+        meta.message_count = messages.len().try_into()?;
+        meta.file_size_bytes = size;
+        if let Some(parent_id) = meta.claude_parent_id()
+            && loaded != TokenTotals::default()
+            && messages.iter().any(|message| message.usage_hash.is_some())
+            && let Some(parent) = db.get_session(parent_id)?
+            && parent.provider == meta.provider
+            && Path::new(&parent.source_path).try_exists()?
+        {
+            // The pending index pass will attribute replayed requests to the parent.
+            let parent = parent
+                .provider
+                .require_runtime()?
+                .load_messages(&parent.id, &parent.source_path)?;
+            let requests: HashSet<_> = parent
+                .messages
+                .iter()
+                .filter_map(|message| message.usage_hash.as_deref())
+                .collect();
+            crate::models::token_totals_excluding(messages, &requests)
+        } else {
+            loaded
+        }
+    } else {
+        // A child consisting entirely of parent replays has no usage rows.
+        let fallback = if meta.claude_parent_id().is_some() {
+            TokenTotals::default()
+        } else {
+            loaded
+        };
+        indexed_or_loaded_token_totals(db, &meta.id, fallback)?
+    };
+    apply_token_totals(meta, totals);
+    Ok(totals)
 }
 
 fn apply_token_totals(meta: &mut SessionMeta, totals: TokenTotals) {

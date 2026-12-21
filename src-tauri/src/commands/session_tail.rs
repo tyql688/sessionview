@@ -44,16 +44,15 @@ pub(super) fn try_tail_fast_path(
         return Ok(None);
     }
 
-    // Cache hit means the full file has already been parsed — let the
-    // existing slow path serve from `Arc<Vec<Message>>` rather than
-    // re-running the tail mmap. Subagent `parent_id` / `project_path`
-    // derivation lives in the full parser only; the caller already has
-    // the correct values on `meta` (loaded from DB), so the fast path
-    // doesn't need to redrive them here.
-    let mtime = std::fs::metadata(&meta.source_path)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    let cache_key = session_cache_key(meta);
+    // A tail alone cannot recover the new message count or full usage.
+    let Ok(source) = std::fs::metadata(&meta.source_path) else {
+        return Ok(None);
+    };
+    if source.len() != meta.file_size_bytes {
+        return Ok(None);
+    }
+    let mtime = source.modified().ok();
+    let cache_key = session_cache_key(meta, source.len());
     if state.session_cache.get(&cache_key, mtime).is_some() {
         return Ok(None);
     }

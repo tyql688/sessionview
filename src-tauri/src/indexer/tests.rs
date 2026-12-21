@@ -211,16 +211,23 @@ fn check_subagent_usage(
     assert_eq!(indexer.reindex().unwrap(), 3);
     assert_eq!(totals(), (20, 55));
     assert_eq!(indexer.reindex().unwrap(), 0);
+    let detail = crate::commands::load_session_detail_for_tests(&db, "agent-example").unwrap();
+    assert_eq!(detail.meta.input_tokens, 0);
+    assert!(!crate::exporter::markdown::render(&detail).contains("### Token Usage"));
 
     fs::write(
         &child,
         format!("{}\n{}", response("shared", 2), response("own", 8)),
     )
     .unwrap();
+    let live = crate::commands::load_session_detail_for_tests(&db, "agent-example").unwrap();
+    assert_eq!((live.meta.input_tokens, live.meta.output_tokens), (10, 8));
     let changed = indexer.reindex().unwrap();
     assert_eq!(totals(), (30, 63));
     assert_eq!(changed, 2);
     assert_eq!(indexer.reindex().unwrap(), 0);
+    let detail = crate::commands::load_session_detail_for_tests(&db, "agent-example").unwrap();
+    assert_eq!(detail.meta.input_tokens, 10);
 
     fs::rename(parent, dir.path().join("archived.jsonl")).unwrap();
     assert_eq!(indexer.reindex().unwrap(), 1);
