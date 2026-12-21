@@ -31,7 +31,7 @@ mod response_item;
 mod usage;
 mod value_helpers;
 
-use usage::{CodexRawUsageCounts, CodexUsageFingerprint};
+use usage::{CodexRawUsageCounts, CodexUsageFingerprint, PendingUsage};
 use value_helpers::push_system_event;
 
 #[derive(Deserialize)]
@@ -47,14 +47,6 @@ pub(super) struct PendingCodexUserMessage {
     pub(super) content: String,
     pub(super) timestamp: Option<String>,
     pub(super) image_segments: Vec<String>,
-}
-
-struct PendingUsage {
-    timestamp: String,
-    turn_id: Option<String>,
-    counts: CodexRawUsageCounts,
-    total_counts: Option<CodexRawUsageCounts>,
-    service_tier: Option<String>,
 }
 
 /// Per-scan accumulator shared between the full-file and tail-only
@@ -117,10 +109,8 @@ pub(super) struct CodexScanAccum {
     /// Active turn identity from `turn_context`, used to pair the new
     /// token_usage_record channel with its legacy token_count duplicate.
     pub(super) current_turn_id: Option<String>,
-    pub(super) unmatched_token_count_usage:
-        std::collections::HashMap<CodexUsageFingerprint, Vec<usize>>,
-    pub(super) unmatched_token_usage_records:
-        std::collections::HashMap<CodexUsageFingerprint, Vec<usize>>,
+    /// Only adjacent usage samples can be two views of the same response.
+    unpaired_usage: Option<(String, PendingUsage)>,
     pub(super) seen_token_usage_record_ids:
         std::collections::HashMap<String, CodexUsageFingerprint>,
     cc_version: Option<String>,
@@ -135,7 +125,6 @@ pub(super) struct CodexScanAccum {
     skipping_fork_context: bool,
     subagent_start_seconds: Option<i64>,
     unmatched_tool_event_count: u32,
-    pub(super) unresolved_usage_event_count: u32,
     parse_warning_count: u32,
 }
 
@@ -212,8 +201,7 @@ impl CodexScanAccum {
             seen_completed_items: std::collections::HashMap::new(),
             seen_assistant_items: std::collections::HashMap::new(),
             current_turn_id: None,
-            unmatched_token_count_usage: std::collections::HashMap::new(),
-            unmatched_token_usage_records: std::collections::HashMap::new(),
+            unpaired_usage: None,
             seen_token_usage_record_ids: std::collections::HashMap::new(),
             cc_version: None,
             git_branch: None,
@@ -224,7 +212,6 @@ impl CodexScanAccum {
             skipping_fork_context: false,
             subagent_start_seconds: None,
             unmatched_tool_event_count: 0,
-            unresolved_usage_event_count: 0,
             parse_warning_count: 0,
         }
     }
@@ -313,35 +300,19 @@ impl CodexScanAccum {
         // Usage that arrived before the file's first turn_context: when the
         // whole file names exactly one model, that model is the answer;
         // ambiguity (or no model at all) stays a counted warning.
+        self.flush_usage();
         let pending = std::mem::take(&mut self.pending_unresolved_usage);
-        if !pending.is_empty() {
-            if self.models_seen.len() == 1 {
-                let model = self.models_seen.iter().next().cloned().unwrap_or_default();
-                for pending in pending {
-                    let key = (
-                        pending.timestamp.clone(),
-                        model.clone(),
-                        pending.counts,
-                        pending.total_counts,
-                    );
-                    if !self.seen_token_events.insert(key) {
-                        continue;
-                    }
-                    self.ingest_token_count_usage(
-                        &pending.timestamp,
-                        model.clone(),
-                        pending.counts,
-                        pending.turn_id,
-                        pending.service_tier,
-                    );
-                }
-            } else {
-                self.unresolved_usage_event_count = self
-                    .unresolved_usage_event_count
-                    .saturating_add(u32::try_from(pending.len()).unwrap_or(u32::MAX));
+        let unresolved_usage_events = if self.models_seen.len() == 1
+            && let Some(model) = self.models_seen.first().cloned()
+        {
+            for snapshot in pending {
+                self.ingest_usage(model.clone(), snapshot);
             }
-        }
-        let unresolved_usage_events = std::mem::take(&mut self.unresolved_usage_event_count);
+            self.flush_usage();
+            0
+        } else {
+            u32::try_from(pending.len()).unwrap_or(u32::MAX)
+        };
         if unresolved_usage_events > 0 {
             log::warn!(
                 "skipped {unresolved_usage_events} Codex token_count event(s) without resolvable models in '{}'",
@@ -361,8 +332,7 @@ impl CodexScanAccum {
     /// so the user can see WHAT survived the compaction, not just that
     /// one happened. The boundary also ends response/snapshot pairing.
     fn handle_compacted(&mut self, entry: &CodexLine, payload: &Value) {
-        self.unmatched_token_count_usage.clear();
-        self.unmatched_token_usage_records.clear();
+        self.flush_usage();
         let message = payload
             .get("message")
             .and_then(|v| v.as_str())
@@ -752,6 +722,7 @@ impl CodexScanAccum {
     }
 
     fn rollback(&mut self, turns: usize) {
+        self.flush_usage();
         self.flush_pending_user_message();
         let retain = self.user_boundaries.len().saturating_sub(turns);
         if let Some(&(messages, content)) = self.user_boundaries.get(retain) {

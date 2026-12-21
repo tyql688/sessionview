@@ -12,13 +12,13 @@ use crate::tool_metadata::{
 };
 
 use super::super::tools::*;
-use super::usage::{codex_usage_from_info, extract_codex_model};
+use super::usage::{PendingUsage, UsageSource, codex_usage_from_info, extract_codex_model};
 use super::value_helpers::{
     codex_call_id, codex_command_value, codex_content_items_text, codex_exec_command_event_result,
     codex_image_generation_result, codex_mcp_tool_call_event_result, codex_patch_event_result,
     dynamic_tool_input, dynamic_tool_result, enrich_existing_tool_message, push_system_event,
 };
-use super::{CodexLine, CodexScanAccum, PendingUsage};
+use super::{CodexLine, CodexScanAccum};
 
 impl CodexScanAccum {
     /// Handle one `token_count` event. Also called while the fork-context
@@ -65,71 +65,45 @@ impl CodexScanAccum {
             }
         }
         if let Some(info) = payload.get("info") {
-            let Some((usage_model, usage_counts)) =
-                codex_usage_from_info(info, &mut self.previous_token_totals)
-            else {
+            let Some(usage) = codex_usage_from_info(info, &mut self.previous_token_totals) else {
                 return;
             };
-            let any_nonzero = usage_counts.any_nonzero();
-            let resolved_model = extract_codex_model(info)
+            if let Some(model) = extract_codex_model(info)
                 .or_else(|| extract_codex_model(payload))
                 .or_else(|| self.current_model.clone())
-                .or_else(|| usage_model.clone());
-            // Cost attribution needs a real model name, so an
-            // unresolvable one drops BOTH the indexer event and the
-            // per-message attachment: keeping one half would show
-            // tokens with no provenance while daily totals undercount.
-            let Some(resolved_model) = resolved_model else {
-                if any_nonzero {
-                    if self.pending_unresolved_usage.is_empty() {
-                        log::debug!(
-                            "first Codex token_count event without a resolvable model is at {:?} in '{}'",
-                            entry.timestamp,
-                            path.display()
-                        );
-                    }
-                    // Defer instead of dropping: scan_lines backfills
-                    // these once the file's model is known.
-                    match entry.timestamp.as_ref() {
-                        Some(ts) => self.pending_unresolved_usage.push(PendingUsage {
-                            timestamp: ts.clone(),
-                            turn_id: self.current_turn_id.clone(),
-                            counts: usage_counts,
-                            total_counts: self.previous_token_totals,
-                            service_tier: self.service_tier.clone(),
-                        }),
-                        None => {
-                            self.unresolved_usage_event_count =
-                                self.unresolved_usage_event_count.saturating_add(1);
-                        }
-                    }
-                }
+                .or(usage.model)
+            {
+                self.models_seen.insert(model.clone());
+                self.current_model = Some(model);
+            }
+            if !usage.counts.any_nonzero() {
+                return;
+            }
+            let Some(timestamp) = entry.timestamp.clone() else {
+                log::warn!(
+                    "skipping Codex token_count without a timestamp in '{}'",
+                    path.display()
+                );
+                self.parse_warning_count = self.parse_warning_count.saturating_add(1);
                 return;
             };
-            self.models_seen.insert(resolved_model.clone());
-            // Codex re-emits some token_count events verbatim. Count an
-            // event identical in timestamp, model, usage, and snapshot once.
-            if let Some(ts) = entry.timestamp.as_ref() {
-                let key = (
-                    ts.clone(),
-                    resolved_model.clone(),
-                    usage_counts,
-                    self.previous_token_totals,
-                );
-                if !self.seen_token_events.insert(key) {
-                    return;
-                }
+            let snapshot = PendingUsage {
+                timestamp,
+                turn_id: self.current_turn_id.clone(),
+                counts: usage.counts,
+                total_counts: usage.total,
+                service_tier: self.service_tier.clone(),
+                message_count: self.messages.len(),
+                source: UsageSource::Snapshot {
+                    cumulative_only: usage.cumulative_only,
+                },
+            };
+            if let Some(model) = self.current_model.clone() {
+                self.ingest_usage(model, snapshot);
+            } else {
+                // Backfill only if the file identifies a single model.
+                self.pending_unresolved_usage.push(snapshot);
             }
-            if any_nonzero && let Some(ts) = entry.timestamp.as_ref() {
-                self.ingest_token_count_usage(
-                    ts,
-                    resolved_model.clone(),
-                    usage_counts,
-                    self.current_turn_id.clone(),
-                    self.service_tier.clone(),
-                );
-            }
-            self.current_model = Some(resolved_model);
         }
     }
 

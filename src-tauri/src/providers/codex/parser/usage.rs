@@ -1,15 +1,9 @@
-//! Codex token-usage parsing and aggregation. Current rollouts emit one
-//! top-level `token_usage_record` per model response, with a stable
-//! `response_id`; older `event_msg.token_count` records remain in the same
-//! stream and usually repeat that response usage a few lines later. Both
-//! channels are parsed, then paired within the active turn by model and all
-//! token components so the response is represented once. Pairing an earlier
-//! token_count also requires matching thread totals. Compaction ends pairing
-//! so equal-sized, unrelated requests remain distinct. Records present in
-//! only one channel still contribute usage. The older channel's cumulative
-//! `total_token_usage` remains a delta fallback for legacy logs. An unchanged
-//! cumulative snapshot is a re-emit, even when its timestamp changes: its
-//! nonzero `last_token_usage` must not be counted again.
+//! Codex may write both a response record and a token-count snapshot.
+//! Pair them within one turn, using the snapshot's accounting timestamp
+//! and the record's response ID. A cumulative-only snapshot can include
+//! a compaction response when their thread totals match. Turn changes and
+//! compaction markers end pairing. Unpaired samples keep their own usage.
+//! Repeated cumulative totals do not advance the ledger.
 
 use std::path::Path;
 
@@ -21,38 +15,18 @@ use crate::provider::UsageEvent;
 use super::{CodexLine, CodexScanAccum};
 
 pub(super) fn extract_codex_model(value: &Value) -> Option<String> {
-    value
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            value
-                .get("info")
-                .and_then(|info| info.get("model"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            value
-                .get("info")
-                .and_then(|info| info.get("model_name"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            value
-                .get("metadata")
-                .and_then(|meta| meta.get("model"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
+    [
+        "/model",
+        "/info/model",
+        "/info/model_name",
+        "/metadata/model",
+    ]
+    .into_iter()
+    .find_map(|key| value.pointer(key)?.as_str().filter(|s| !s.is_empty()))
+    .map(str::to_owned)
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(in crate::providers::codex) struct CodexRawUsageCounts {
     pub(super) input: u64,
     pub(super) cache_read: u64,
@@ -72,11 +46,45 @@ impl CodexRawUsageCounts {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub(in crate::providers::codex) struct CodexUsageFingerprint {
     turn_id: Option<String>,
     model: String,
     counts: CodexRawUsageCounts,
+}
+
+pub(super) enum UsageSource {
+    Record(String),
+    Snapshot { cumulative_only: bool },
+}
+
+pub(super) struct PendingUsage {
+    pub(super) timestamp: String,
+    pub(super) turn_id: Option<String>,
+    pub(super) counts: CodexRawUsageCounts,
+    pub(super) total_counts: Option<CodexRawUsageCounts>,
+    pub(super) service_tier: Option<String>,
+    pub(super) message_count: usize,
+    pub(super) source: UsageSource,
+}
+
+impl PendingUsage {
+    fn pairs_with(&self, next: &Self) -> bool {
+        if self.turn_id != next.turn_id {
+            return false;
+        }
+        let totals_match = self.total_counts.is_some() && self.total_counts == next.total_counts;
+        match (&self.source, &next.source) {
+            (UsageSource::Record(_), UsageSource::Snapshot { cumulative_only }) => {
+                self.counts == next.counts || (*cumulative_only && totals_match)
+            }
+            // A later record with equal counts may be a second request.
+            (UsageSource::Snapshot { cumulative_only }, UsageSource::Record(_)) => {
+                totals_match && (*cumulative_only || self.counts == next.counts)
+            }
+            _ => false,
+        }
+    }
 }
 
 type RawCodexUsage = (Option<String>, CodexRawUsageCounts);
@@ -125,42 +133,39 @@ fn normalize_codex_raw_usage(value: &Value) -> Option<RawCodexUsage> {
     ))
 }
 
+pub(super) struct TokenSnapshot {
+    pub(super) model: Option<String>,
+    pub(super) counts: CodexRawUsageCounts,
+    pub(super) total: Option<CodexRawUsageCounts>,
+    pub(super) cumulative_only: bool,
+}
+
 pub(super) fn codex_usage_from_info(
     info: &Value,
     previous_totals: &mut Option<CodexRawUsageCounts>,
-) -> Option<RawCodexUsage> {
-    let last_usage = info
-        .get("last_token_usage")
-        .and_then(normalize_codex_raw_usage);
-    let total_usage = info
-        .get("total_token_usage")
-        .and_then(normalize_codex_raw_usage);
-
-    if let Some((_, total_counts)) = &total_usage
-        && previous_totals.as_ref() == Some(total_counts)
-    {
-        return None;
-    }
-
-    match (last_usage, total_usage) {
-        // Per-response `last_token_usage` is authoritative when the cumulative
-        // snapshot changes (including after compaction resets it). Keep the
-        // running total in sync for the delta fallback below.
-        (Some(last), total) => {
-            if let Some((_, total_counts)) = total {
-                *previous_totals = Some(total_counts);
-            }
-            Some(last)
+) -> Option<TokenSnapshot> {
+    let last = normalize_codex_raw_usage(&info["last_token_usage"]);
+    let total = normalize_codex_raw_usage(&info["total_token_usage"]);
+    let previous = *previous_totals;
+    let totals = total.as_ref().map(|(_, counts)| *counts);
+    if totals.is_some() {
+        if totals == previous {
+            return None;
         }
-        // Older logs carry only the cumulative total — recover the per-turn
-        // amount as the delta from the previous event.
-        (None, Some((model, total_counts))) => {
-            let delta = subtract_codex_usage(total_counts, *previous_totals);
-            *previous_totals = Some(total_counts);
-            Some((model, delta))
-        }
-        (None, None) => None,
+        *previous_totals = totals;
     }
+    // An explicit last request stays authoritative even after a reset.
+    let cumulative_only = last.is_none();
+    let (model, counts) = last.or_else(|| {
+        let (model, counts) = total?;
+        Some((model, subtract_codex_usage(counts, previous)))
+    })?;
+    Some(TokenSnapshot {
+        model,
+        counts,
+        total: totals,
+        cumulative_only,
+    })
 }
 
 pub(super) fn codex_token_usage_from_counts(counts: CodexRawUsageCounts) -> Option<TokenUsage> {
@@ -236,14 +241,7 @@ fn subtract_codex_usage(
     current: CodexRawUsageCounts,
     previous: Option<CodexRawUsageCounts>,
 ) -> CodexRawUsageCounts {
-    let prev = previous.unwrap_or(CodexRawUsageCounts {
-        input: 0,
-        cache_read: 0,
-        cache_write: 0,
-        output: 0,
-        reasoning: 0,
-        total: 0,
-    });
+    let prev = previous.unwrap_or_default();
     CodexRawUsageCounts {
         input: current.input.saturating_sub(prev.input),
         cache_read: current.cache_read.saturating_sub(prev.cache_read),
@@ -286,8 +284,7 @@ impl CodexScanAccum {
     pub(super) fn begin_usage_turn(&mut self, turn_id: Option<&str>) {
         let next_turn_id = turn_id.filter(|id| !id.is_empty()).map(str::to_string);
         if self.current_turn_id != next_turn_id {
-            self.unmatched_token_count_usage.clear();
-            self.unmatched_token_usage_records.clear();
+            self.flush_usage();
         }
         self.current_turn_id = next_turn_id;
     }
@@ -310,26 +307,27 @@ impl CodexScanAccum {
         let Some(response_id) = payload
             .get("response_id")
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.trim().is_empty())
         else {
             self.warn_bad_token_usage_record(path, "missing response_id");
             return;
         };
-        let Some(turn_id) = payload
-            .get("turn_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            self.warn_bad_token_usage_record(path, "missing turn_id");
-            return;
-        };
-        if let Some(current_turn_id) = self.current_turn_id.as_deref() {
-            if current_turn_id != turn_id {
+        // Older compaction records identify the response without naming a turn.
+        if let Some(value) = payload.get("turn_id").filter(|v| !v.is_null()) {
+            let Some(turn_id) = value.as_str().filter(|id| !id.trim().is_empty()) else {
+                self.warn_bad_token_usage_record(path, "invalid turn_id");
+                return;
+            };
+            if self
+                .current_turn_id
+                .as_deref()
+                .is_some_and(|active| active != turn_id)
+            {
                 self.warn_bad_token_usage_record(path, "turn_id disagrees with turn_context");
                 return;
             }
-        } else {
-            self.current_turn_id = Some(turn_id.to_string());
+            self.current_turn_id
+                .get_or_insert_with(|| turn_id.to_owned());
         }
         let Some(usage_value) = payload.get("usage") else {
             self.warn_bad_token_usage_record(path, "missing usage");
@@ -373,80 +371,12 @@ impl CodexScanAccum {
         if self.model.is_none() {
             self.model = Some(resolved_model.clone());
         }
-        let thread_totals = payload
-            .get("thread_token_usage")
-            .and_then(normalize_codex_raw_usage)
-            .map(|(_, counts)| counts);
-        // A preceding legacy snapshot is the same response only when the
-        // response's cumulative ledger agrees; token amounts alone do not
-        // identify a request.
-        if thread_totals.is_none() || thread_totals != self.previous_token_totals {
-            self.unmatched_token_count_usage.clear();
-        }
-        // `turn_token_usage` and `thread_token_usage` are cumulative snapshots.
-        // Emitting either beside per-response `usage` would double-count; the
-        // stable response id plus the per-response counts are the normalized
-        // event SessionView needs for display and aggregation.
-        self.ingest_token_usage_record(
-            timestamp,
-            resolved_model,
-            counts,
-            Some(turn_id.to_string()),
-            response_id,
-            path,
-        );
-    }
-
-    pub(super) fn ingest_token_count_usage(
-        &mut self,
-        timestamp: &str,
-        model: String,
-        counts: CodexRawUsageCounts,
-        turn_id: Option<String>,
-        service_tier: Option<String>,
-    ) {
         if !counts.any_nonzero() {
             return;
         }
         let fingerprint = CodexUsageFingerprint {
-            turn_id,
-            model: model.clone(),
-            counts,
-        };
-        let paired = self
-            .unmatched_token_usage_records
-            .get_mut(&fingerprint)
-            .and_then(Vec::pop)
-            .is_some();
-        self.unmatched_token_usage_records.clear();
-        if paired {
-            return;
-        }
-        if let Some(event_index) =
-            self.push_usage_event(timestamp, model, counts, None, service_tier)
-        {
-            self.unmatched_token_count_usage
-                .entry(fingerprint)
-                .or_default()
-                .push(event_index);
-        }
-    }
-
-    fn ingest_token_usage_record(
-        &mut self,
-        timestamp: &str,
-        model: String,
-        counts: CodexRawUsageCounts,
-        turn_id: Option<String>,
-        response_id: &str,
-        path: &Path,
-    ) {
-        if !counts.any_nonzero() {
-            return;
-        }
-        let fingerprint = CodexUsageFingerprint {
-            turn_id,
-            model: model.clone(),
+            turn_id: self.current_turn_id.clone(),
+            model: resolved_model.clone(),
             counts,
         };
         if let Some(previous) = self.seen_token_usage_record_ids.get(response_id) {
@@ -455,48 +385,68 @@ impl CodexScanAccum {
             }
             return;
         }
-        // Only the latest response can own the next legacy usage snapshot.
-        self.unmatched_token_usage_records.clear();
         self.seen_token_usage_record_ids
-            .insert(response_id.to_string(), fingerprint.clone());
-        let usage_hash = format!("codex-response:{response_id}");
-        if let Some(event_index) = self
-            .unmatched_token_count_usage
-            .get_mut(&fingerprint)
-            .and_then(Vec::pop)
-        {
-            self.usage_events[event_index].usage_hash = Some(usage_hash);
-            return;
-        }
-        if let Some(event_index) = self.push_usage_event(
-            timestamp,
-            model,
-            counts,
-            Some(usage_hash),
-            self.service_tier.clone(),
-        ) {
-            self.unmatched_token_usage_records
-                .entry(fingerprint)
-                .or_default()
-                .push(event_index);
-        }
+            .insert(response_id.to_owned(), fingerprint);
+        self.ingest_usage(
+            resolved_model,
+            PendingUsage {
+                timestamp: timestamp.clone(),
+                turn_id: self.current_turn_id.clone(),
+                counts,
+                total_counts: payload
+                    .get("thread_token_usage")
+                    .and_then(normalize_codex_raw_usage)
+                    .map(|(_, counts)| counts),
+                service_tier: self.service_tier.clone(),
+                message_count: self.messages.len(),
+                source: UsageSource::Record(response_id.to_owned()),
+            },
+        );
     }
 
-    fn push_usage_event(
-        &mut self,
-        timestamp: &str,
-        model: String,
-        counts: CodexRawUsageCounts,
-        usage_hash: Option<String>,
-        service_tier: Option<String>,
-    ) -> Option<usize> {
-        let Some(usage) = codex_token_usage_from_counts(counts) else {
-            self.parse_warning_count = self.parse_warning_count.saturating_add(1);
-            return None;
+    pub(super) fn ingest_usage(&mut self, model: String, sample: PendingUsage) {
+        if matches!(sample.source, UsageSource::Snapshot { .. })
+            && !self.seen_token_events.insert((
+                sample.timestamp.clone(),
+                model.clone(),
+                sample.counts,
+                sample.total_counts,
+            ))
+        {
+            return;
+        }
+        if let Some((previous_model, previous)) = &mut self.unpaired_usage
+            && *previous_model == model
+            && previous.pairs_with(&sample)
+        {
+            match sample.source {
+                UsageSource::Record(_) => previous.source = sample.source,
+                UsageSource::Snapshot { .. } => {
+                    previous.timestamp = sample.timestamp;
+                    previous.counts = sample.counts;
+                }
+            }
+            self.flush_usage();
+            return;
+        }
+        self.flush_usage();
+        self.unpaired_usage = Some((model, sample));
+    }
+
+    pub(super) fn flush_usage(&mut self) {
+        let Some((model, sample)) = self.unpaired_usage.take() else {
+            return;
         };
-        let event_index = self.usage_events.len();
+        let Some(usage) = codex_token_usage_from_counts(sample.counts) else {
+            self.parse_warning_count = self.parse_warning_count.saturating_add(1);
+            return;
+        };
+        let usage_hash = match sample.source {
+            UsageSource::Record(id) => Some(format!("codex-response:{id}")),
+            UsageSource::Snapshot { .. } => None,
+        };
         self.usage_events.push(UsageEvent {
-            timestamp: timestamp.to_string(),
+            timestamp: sample.timestamp,
             model: model.clone(),
             turn_count: 1,
             input_tokens: u64::from(usage.input_tokens),
@@ -504,12 +454,14 @@ impl CodexScanAccum {
             cache_read_input_tokens: u64::from(usage.cache_read_input_tokens),
             cache_creation_input_tokens: u64::from(usage.cache_creation_input_tokens),
             usage_hash,
-            codex_service_tier: service_tier,
+            codex_service_tier: sample.service_tier,
             cost_is_estimate: false,
             cost_usd: None,
         });
-        add_usage_to_last_assistant(&mut self.messages, usage, Some(model));
-        Some(event_index)
+        // Tool output or another message may arrive before the snapshot.
+        if let Some(messages) = self.messages.get_mut(..sample.message_count) {
+            add_usage_to_last_assistant(messages, usage, Some(model));
+        }
     }
 
     fn warn_bad_token_usage_record(&mut self, path: &Path, reason: &str) {

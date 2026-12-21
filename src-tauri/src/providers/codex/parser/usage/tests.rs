@@ -44,6 +44,7 @@ fn scan(lines: Vec<CodexLine>) -> CodexScanAccum {
     for line in lines {
         accum.scan_line(&line, Path::new("fixture.jsonl"));
     }
+    accum.flush_usage();
     assert_eq!(accum.parse_warning_count, 0);
     accum
 }
@@ -60,6 +61,7 @@ fn repeated_snapshots_and_response_record_count_once_in_either_order() {
         let accum = scan(lines);
         assert_eq!(accum.usage_events.len(), 1);
         let event = &accum.usage_events[0];
+        assert_eq!(event.timestamp, "2026-09-01T00:00:02Z");
         assert_eq!(
             event.usage_hash.as_deref(),
             Some("codex-response:response-test")
@@ -68,6 +70,78 @@ fn repeated_snapshots_and_response_record_count_once_in_either_order() {
         assert_eq!(event.cache_read_input_tokens, 40);
         assert_eq!(event.cache_creation_input_tokens, 10);
         assert_eq!(event.output_tokens, 10); // Reasoning is a subset of output.
+    }
+}
+
+#[test]
+fn paired_request_uses_the_first_advancing_snapshot_across_midnight() {
+    let mut record = response("response-before-midnight");
+    record.timestamp = Some("2026-08-31T23:59:59Z".to_owned());
+    let accum = scan(vec![
+        record,
+        snapshot(0, usage(1), usage(1)),
+        snapshot(1, usage(1), usage(1)),
+    ]);
+    assert_eq!(accum.usage_events.len(), 1);
+    assert_eq!(accum.usage_events[0].timestamp, "2026-09-01T00:00:00Z");
+}
+
+#[test]
+fn cumulative_only_snapshot_includes_the_compaction_response() {
+    let mut record = response("compact-test");
+    record.payload.as_mut().unwrap()["thread_token_usage"] = usage(4);
+    let marker = serde_json::from_value(json!({
+        "type": "compacted", "payload": {"compaction_response_id": "compact-test"},
+    }))
+    .unwrap();
+    let message = serde_json::from_value(json!({
+        "type": "response_item", "payload": {
+            "type": "message", "role": "assistant",
+            "content": [{"type":"output_text","text":"ready"}],
+        }
+    }))
+    .unwrap();
+    let accum = scan(vec![
+        message,
+        record,
+        snapshot(2, Value::Null, usage(4)),
+        marker,
+    ]);
+    assert_eq!(accum.usage_events.len(), 1);
+    let event = &accum.usage_events[0];
+    assert_eq!(event.input_tokens, 200);
+    assert_eq!(event.output_tokens, 40);
+    assert_eq!(event.cache_read_input_tokens, 160);
+    assert_eq!(event.cache_creation_input_tokens, 40);
+    let usage = accum.messages[0].token_usage.as_ref().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (200, 40));
+}
+
+#[test]
+fn compaction_without_turn_id_keeps_the_identified_response_in_either_order() {
+    for marker_first in [true, false] {
+        let record = serde_json::from_value(json!({
+            "timestamp": "2026-09-01T00:00:01Z", "type": "token_usage_record",
+            "payload": {"response_id": "compact-test", "usage": usage(1)}
+        }))
+        .unwrap();
+        let marker = serde_json::from_value(json!({
+            "type": "compacted", "payload": {"compaction_response_id": "compact-test"}
+        }))
+        .unwrap();
+        let lines = if marker_first {
+            vec![marker, record]
+        } else {
+            vec![record, marker]
+        };
+        let accum = scan(lines);
+        assert_eq!(accum.usage_events.len(), 1);
+        let event = &accum.usage_events[0];
+        assert_eq!(
+            event.usage_hash.as_deref(),
+            Some("codex-response:compact-test")
+        );
+        assert_eq!(event.timestamp, "2026-09-01T00:00:01Z");
     }
 }
 
@@ -298,6 +372,7 @@ fn unprovable_replay_timestamps_warn_and_skip_usage() {
             &snapshot(6, usage(1), usage(10)),
             Path::new("fixture.jsonl"),
         );
+        accum.flush_usage();
         assert_eq!(accum.usage_events.len(), 1);
         assert_eq!(accum.usage_events[0].input_tokens, 50);
     }
@@ -343,6 +418,7 @@ fn foreign_thread_response_is_not_child_usage() {
     let mut own = response("own-response");
     own.payload.as_mut().unwrap()["thread_id"] = json!("child-test");
     accum.scan_line(&own, Path::new("fixture.jsonl"));
+    accum.flush_usage();
     assert_eq!(accum.usage_events.len(), 1);
 }
 
@@ -382,6 +458,7 @@ fn explicit_ordinal_boundary_excludes_inherited_usage() {
     let mut own = snapshot(2, usage(1), usage(10));
     own.ordinal = Some(5);
     accum.scan_line(&own, Path::new("fixture.jsonl"));
+    accum.flush_usage();
     assert_eq!(accum.usage_events.len(), 1);
     assert_eq!(accum.usage_events[0].input_tokens, 50);
 }
