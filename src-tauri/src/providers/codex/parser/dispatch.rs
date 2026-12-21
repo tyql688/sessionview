@@ -131,6 +131,12 @@ impl CodexScanAccum {
             "turn_context" => self.handle_turn_context(payload),
             "event_msg" => self.handle_event_msg(entry, payload, path),
             "token_usage_record" => self.handle_token_usage_record(entry, payload, path),
+            // Realtime session boundaries carry connection metadata only.
+            "realtime_item"
+                if matches!(
+                    payload.get("type").and_then(Value::as_str),
+                    Some("realtime_session_started" | "realtime_session_closed")
+                ) => {}
             // Environment snapshots and agent-team turn bookkeeping carry no
             // transcript or usage data.
             "world_state" | "inter_agent_communication_metadata" | "inter_agent_communication" => {}

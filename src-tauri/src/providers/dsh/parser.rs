@@ -630,6 +630,9 @@ fn handle_record(record: &Value, state: &mut ParseState) {
         | "feedback/message-delete"
         | "hook/invoked"
         | "hook/result"
+        // Job lifecycle metadata accompanies the tool/call and tool/result pair.
+        | "job/registered"
+        | "job/settled"
         | "team/member"
         | "team/task"
         | "team/message/queued"
@@ -2672,6 +2675,31 @@ mod tests {
             .iter()
             .filter(|m| m.role == MessageRole::Tool)
             .collect()
+    }
+
+    #[test]
+    fn job_lifecycle_preserves_one_tool_result_without_warnings() {
+        let session = parse_lines(&[
+            &versioned_header_line(4, "/tmp/p"),
+            &user_message_line(1, 1000, r#"{"kind":"user"}"#, r#""run""#),
+            &tool_call_line(2, 1001, "c1", "pwsh", r#""{\"command\":\"echo ok\"}""#),
+            &event_line(
+                "job/registered",
+                3,
+                1002,
+                r#"{"jobId":"j1","kind":"pwsh","toolCall":{"callId":"c1","rootCallId":"c1"}}"#,
+            ),
+            &event_line(
+                "job/settled",
+                4,
+                1003,
+                r#"{"jobId":"j1","kind":"pwsh","toolCall":{"callId":"c1","rootCallId":"c1"},"detail":"done"}"#,
+            ),
+            &v4_tool_result_line(5, "c1", r#""ok""#, false, ""),
+        ]);
+        assert_eq!(session.parse_warning_count, 0);
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(tool_messages(&session)[0].content, "ok");
     }
 
     #[test]

@@ -1183,6 +1183,26 @@ fn malformed_token_usage_record_remains_a_parse_warning() {
 }
 
 #[test]
+fn realtime_session_boundaries_are_metadata_and_unknown_items_still_warn() {
+    let mut accum = super::CodexScanAccum::new();
+    for (kind, warnings) in [
+        ("realtime_session_started", 0),
+        ("realtime_session_closed", 0),
+        ("future_realtime_item", 1),
+    ] {
+        let line = serde_json::from_value(json!({
+            "type": "realtime_item",
+            "payload": {"type": kind, "id": "item-test", "realtime_session_id": "rt-test"},
+        }))
+        .unwrap();
+        accum.scan_line(&line, std::path::Path::new("fixture.jsonl"));
+        assert_eq!(accum.parse_warning_count, warnings, "{kind}");
+    }
+    assert!(accum.messages.is_empty());
+    assert!(accum.usage_events.is_empty());
+}
+
+#[test]
 fn unknown_top_level_record_remains_a_parse_warning() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("codex.jsonl");

@@ -62,7 +62,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "dsh"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("3")
+        Some("4")
     }
 }
 
