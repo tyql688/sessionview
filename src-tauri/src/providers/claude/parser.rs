@@ -369,6 +369,31 @@ fn parent_id_from_path(path: &Path) -> Option<String> {
     Some(session_dir.file_name()?.to_str()?.to_string())
 }
 
+/// A title can change independently of the transcript's size and timestamp.
+fn source_stamp(metadata: &fs::Metadata, title: Option<&str>) -> i64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Ok(modified) = metadata.modified() else {
+        return 0;
+    };
+    let mut hash = DefaultHasher::new();
+    (modified, title).hash(&mut hash);
+    (hash.finish() & i64::MAX as u64) as i64
+}
+
+pub(super) fn is_current(
+    path: &Path,
+    known: &crate::provider::SourceState,
+    title: Option<&str>,
+) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if metadata.len() != known.size || known.mtime == 0 {
+        return false;
+    }
+    known.mtime == source_stamp(&metadata, title)
+}
+
 pub(crate) fn subagent_title(path: &Path) -> Option<String> {
     let meta_path = path.with_extension("meta.json");
     let meta_content = match fs::read_to_string(&meta_path) {
@@ -412,7 +437,7 @@ pub(crate) fn parse_session_file_for(
     parse_session_with_title(path, format, title)
 }
 
-pub(crate) fn parse_session_with_title(
+pub(super) fn parse_session_with_title(
     path: &Path,
     format: TranscriptFormat,
     source_title: Option<String>,
@@ -442,16 +467,7 @@ pub(crate) fn parse_session_with_title(
     let reader = BufReader::new(file);
     let mut accum = ScanAccum::new(format);
     let parent_id = parent_id_from_path(path);
-    let source_mtime = match format {
-        TranscriptFormat::Claude => metadata
-            .modified()
-            .ok()
-            .and_then(crate::provider::system_time_to_epoch_seconds)
-            .unwrap_or(0),
-        TranscriptFormat::Qoder => {
-            crate::providers::qoder::source_stamp(&metadata, source_title.as_deref())
-        }
-    };
+    let source_mtime = source_stamp(&metadata, source_title.as_deref());
     match scan_jsonl_lines(reader, path, &mut accum) {
         ScanOutcome::Completed => {}
         ScanOutcome::Canceled => return None,

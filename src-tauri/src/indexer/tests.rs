@@ -152,12 +152,33 @@ fn index_content_revision_refreshes_unchanged_sources_once() {
 
 #[test]
 fn claude_incremental_scan_counts_parent_usage_once_when_a_subagent_changes() {
-    use crate::db::queries::UsageBucketBounds;
     use crate::providers::claude::ClaudeProvider;
-    use std::fs;
 
     let dir = TempDir::new().unwrap();
-    let project = dir.path().join(".claude/projects/example");
+    check_subagent_usage(&dir, ".claude", || {
+        Box::new(ClaudeProvider::with_home(dir.path().to_owned()))
+    });
+}
+
+#[test]
+fn mirror_incremental_scan_counts_parent_usage_once_when_a_subagent_changes() {
+    use crate::providers::cc_mirror::CcMirrorProvider;
+
+    let dir = TempDir::new().unwrap();
+    check_subagent_usage(&dir, ".cc-mirror/example/config", || {
+        Box::new(CcMirrorProvider::for_home(dir.path()))
+    });
+}
+
+fn check_subagent_usage(
+    dir: &TempDir,
+    config: &str,
+    provider: impl FnOnce() -> Box<dyn SessionProvider>,
+) {
+    use crate::db::queries::UsageBucketBounds;
+    use std::fs;
+
+    let project = dir.path().join(config).join("projects/example");
     let children = project.join("parent/subagents/workflows/workflow-a");
     fs::create_dir_all(&children).unwrap();
     let parent = project.join("parent.jsonl");
@@ -178,14 +199,12 @@ fn claude_incremental_scan_counts_parent_usage_once_when_a_subagent_changes() {
     )
     .unwrap();
     let db = Arc::new(Database::open(dir.path()).unwrap());
-    let indexer = super::Indexer::new(
-        db.clone(),
-        vec![Box::new(ClaudeProvider::with_home(dir.path().to_owned()))],
-        dir.path().to_owned(),
-    );
+    let provider = provider();
+    let providers = [provider.provider().key().to_owned()];
+    let indexer = super::Indexer::new(db.clone(), vec![provider], dir.path().to_owned());
     let totals = || {
         let rows = db
-            .usage_by_model(&["claude".into()], UsageBucketBounds::default())
+            .usage_by_model(&providers, UsageBucketBounds::default())
             .unwrap();
         (rows[0].input_tokens, rows[0].output_tokens)
     };
@@ -206,6 +225,36 @@ fn claude_incremental_scan_counts_parent_usage_once_when_a_subagent_changes() {
     fs::rename(parent, dir.path().join("archived.jsonl")).unwrap();
     assert_eq!(indexer.reindex().unwrap(), 1);
     assert_eq!(totals(), (30, 15));
+}
+
+#[test]
+fn empty_agents_do_not_invalidate_the_parent_but_agent_titles_do() {
+    use crate::providers::claude::ClaudeProvider;
+    use std::fs;
+    let dir = TempDir::new().unwrap();
+    let project = dir.path().join(".claude/projects/example");
+    let children = project.join("parent/subagents");
+    fs::create_dir_all(&children).unwrap();
+    let prompt = r#"{"type":"user","message":{"role":"user","content":"find usages"}}"#;
+    fs::write(project.join("parent.jsonl"), prompt).unwrap();
+    fs::write(children.join("agent-placeholder.jsonl"), "").unwrap();
+    fs::write(children.join("agent-example.jsonl"), prompt).unwrap();
+    let db = Arc::new(Database::open(dir.path()).unwrap());
+    let provider = ClaudeProvider::with_home(dir.path().to_owned());
+    let indexer = super::Indexer::new(db.clone(), vec![Box::new(provider)], dir.path().to_owned());
+    assert_eq!(indexer.reindex().unwrap(), 2);
+    assert_eq!(indexer.reindex().unwrap(), 0);
+    fs::write(
+        children.join("agent-example.meta.json"),
+        r#"{"description":"Review files"}"#,
+    )
+    .unwrap();
+    indexer.reindex().unwrap();
+    assert_eq!(
+        db.get_session("agent-example").unwrap().unwrap().title,
+        "Review files"
+    );
+    assert_eq!(indexer.reindex().unwrap(), 0);
 }
 
 #[test]

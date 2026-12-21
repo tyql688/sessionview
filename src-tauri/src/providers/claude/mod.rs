@@ -11,7 +11,6 @@ use crate::models::Provider;
 use crate::provider::util::subagents_ancestor;
 use crate::provider::{
     LoadedSession, ParsedSession, ProviderError, ScanOutcome, SessionProvider, SourceState,
-    partition_files_by_freshness,
 };
 
 pub(crate) struct Descriptor;
@@ -32,7 +31,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "claude"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("3")
+        Some("4")
     }
 }
 
@@ -58,7 +57,7 @@ impl ClaudeProvider {
 
 /// Claude Code, CC-Mirror and Qoder keep roots one level below projects/.
 /// Only a session's subagents/ subtree can contain nested transcripts.
-pub(super) fn project_transcripts(projects: &Path) -> Vec<PathBuf> {
+fn project_transcripts(projects: &Path) -> Vec<PathBuf> {
     fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => Some(entries),
@@ -105,6 +104,70 @@ fn transcript_root(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.with_extension(""))
 }
 
+pub(super) fn scan_transcripts(
+    projects: &Path,
+    known: &HashMap<String, SourceState>,
+    format: parser::TranscriptFormat,
+    titles: &HashMap<String, String>,
+) -> ScanOutcome {
+    let mut to_parse = Vec::new();
+    let mut unchanged_source_paths = Vec::new();
+    for path in project_transcripts(projects) {
+        let title = if subagents_ancestor(&path).is_some() {
+            parser::subagent_title(&path)
+        } else {
+            path.file_stem()
+                .and_then(|id| id.to_str())
+                .and_then(|id| titles.get(id))
+                .cloned()
+        };
+        let key = path.to_string_lossy();
+        if known
+            .get(key.as_ref())
+            .is_some_and(|state| parser::is_current(&path, state, title.as_deref()))
+        {
+            unchanged_source_paths.push(key.into_owned());
+        } else {
+            to_parse.push((path, title));
+        }
+    }
+    let mut parsed: Vec<_> = to_parse
+        .into_par_iter()
+        .filter_map(|(path, title)| parser::parse_session_with_title(&path, format, title))
+        .collect();
+
+    // Claude subagents can replay the parent's requests. Reconcile the whole
+    // family if a transcript gained messages, changed or disappeared. Empty
+    // placeholders have no indexed requests and do not invalidate siblings.
+    if format == parser::TranscriptFormat::Claude && !unchanged_source_paths.is_empty() {
+        let unchanged: HashSet<_> = unchanged_source_paths.iter().collect();
+        let mut dirty: HashSet<_> = parsed
+            .iter()
+            .map(|s| transcript_root(Path::new(&s.meta.source_path)))
+            .collect();
+        for path in known.keys() {
+            if !unchanged.contains(path) && Path::new(path).starts_with(projects) {
+                dirty.insert(transcript_root(Path::new(path)));
+            }
+        }
+        if !dirty.is_empty() {
+            let siblings: Vec<_> = unchanged_source_paths
+                .extract_if(.., |path| dirty.contains(&transcript_root(Path::new(path))))
+                .collect();
+            parsed.par_extend(
+                siblings
+                    .par_iter()
+                    .filter_map(|path| parser::parse_session_file(Path::new(path))),
+            );
+        }
+    }
+    parsed.sort_unstable_by(|a, b| a.meta.source_path.cmp(&b.meta.source_path));
+    ScanOutcome {
+        parsed,
+        unchanged_source_paths,
+    }
+}
+
 impl SessionProvider for ClaudeProvider {
     fn provider(&self) -> Provider {
         Provider::Claude
@@ -123,37 +186,12 @@ impl SessionProvider for ClaudeProvider {
         &self,
         known: &HashMap<String, SourceState>,
     ) -> Result<ScanOutcome, ProviderError> {
-        let projects = self.projects_dir();
-        let files = project_transcripts(&projects);
-        let (mut to_parse, mut unchanged_source_paths) = partition_files_by_freshness(files, known);
-        // Subagents can replay part of their parent's response. The indexer
-        // deduplicates request IDs within a batch, so a new, changed or missing
-        // transcript invalidates the whole group, including workflow agents.
-        let unchanged: HashSet<_> = unchanged_source_paths.iter().collect();
-        let mut dirty: HashSet<_> = to_parse.iter().map(|path| transcript_root(path)).collect();
-        for path in known.keys() {
-            if !unchanged.contains(path) && Path::new(path).starts_with(&projects) {
-                dirty.insert(transcript_root(Path::new(path)));
-            }
-        }
-        if !dirty.is_empty() {
-            unchanged_source_paths.retain(|path| {
-                if dirty.contains(&transcript_root(Path::new(path))) {
-                    to_parse.push(PathBuf::from(path));
-                    return false;
-                }
-                true
-            });
-        }
-        to_parse.sort_unstable();
-        let parsed: Vec<ParsedSession> = to_parse
-            .par_iter()
-            .filter_map(|path| parser::parse_session_file(path))
-            .collect();
-        Ok(ScanOutcome {
-            parsed,
-            unchanged_source_paths,
-        })
+        Ok(scan_transcripts(
+            &self.projects_dir(),
+            known,
+            parser::TranscriptFormat::Claude,
+            &HashMap::new(),
+        ))
     }
 
     fn load_messages(

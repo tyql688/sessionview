@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::models::{Provider, SessionMeta};
@@ -204,17 +203,6 @@ impl CcMirrorProvider {
         }
     }
 
-    fn collect_jsonl_files(&self) -> Vec<(PathBuf, Variant)> {
-        self.variants
-            .iter()
-            .flat_map(|variant| {
-                super::claude::project_transcripts(&variant.projects_dir)
-                    .into_iter()
-                    .map(|file| (file, variant.clone()))
-            })
-            .collect()
-    }
-
     fn variant_by_path(&self, source_path: &str) -> Option<&Variant> {
         let normalized = source_path.replace('\\', "/");
         self.variants
@@ -252,49 +240,31 @@ impl SessionProvider for CcMirrorProvider {
     }
 
     fn scan_all(&self) -> Result<Vec<ParsedSession>, ProviderError> {
-        let all_files = self.collect_jsonl_files();
-        let sessions: Vec<ParsedSession> = all_files
-            .par_iter()
-            .filter_map(|(path, variant)| {
-                let mut parsed = parser::parse_session_file(path)?;
-                Self::apply_variant(&mut parsed, variant);
-                Some(parsed)
-            })
-            .collect();
-        Ok(sessions)
+        self.scan_incremental(&HashMap::new())
+            .map(|scan| scan.parsed)
     }
 
     fn scan_incremental(
         &self,
         known: &HashMap<String, SourceState>,
     ) -> Result<ScanOutcome, ProviderError> {
-        // cc-mirror keeps `(path, variant)` pairs so we can't use the
-        // generic helper directly — variant identity matters for
-        // `apply_variant`. Inline the (size, mtime) check here.
-        let all_files = self.collect_jsonl_files();
-        let mut to_parse: Vec<(PathBuf, Variant)> = Vec::with_capacity(all_files.len());
-        let mut unchanged_source_paths: Vec<String> = Vec::new();
-        for (path, variant) in all_files {
-            let path_str = path.to_string_lossy().to_string();
-            match known.get(&path_str) {
-                Some(state) if crate::provider::source_state_matches(&path, state) => {
-                    unchanged_source_paths.push(path_str);
-                }
-                _ => to_parse.push((path, variant)),
+        let mut outcome = ScanOutcome::default();
+        for variant in &self.variants {
+            let mut scan = super::claude::scan_transcripts(
+                &variant.projects_dir,
+                known,
+                parser::TranscriptFormat::Claude,
+                &HashMap::new(),
+            );
+            for parsed in &mut scan.parsed {
+                Self::apply_variant(parsed, variant);
             }
+            outcome.parsed.extend(scan.parsed);
+            outcome
+                .unchanged_source_paths
+                .extend(scan.unchanged_source_paths);
         }
-        let parsed: Vec<ParsedSession> = to_parse
-            .par_iter()
-            .filter_map(|(path, variant)| {
-                let mut parsed = parser::parse_session_file(path)?;
-                Self::apply_variant(&mut parsed, variant);
-                Some(parsed)
-            })
-            .collect();
-        Ok(ScanOutcome {
-            parsed,
-            unchanged_source_paths,
-        })
+        Ok(outcome)
     }
 
     fn load_messages(

@@ -10,10 +10,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
-
-use rayon::prelude::*;
 
 use crate::models::Provider;
 use crate::provider::{
@@ -113,27 +110,6 @@ pub(crate) fn desktop_task(id: &str, config: &Path) -> anyhow::Result<bool> {
     desktop::has_task(config, id)
 }
 
-/// A title can change independently of the transcript's size and timestamp.
-pub(crate) fn source_stamp(metadata: &fs::Metadata, title: Option<&str>) -> i64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let Ok(modified) = metadata.modified() else {
-        return 0;
-    };
-    let mut hash = DefaultHasher::new();
-    (modified, title).hash(&mut hash);
-    (hash.finish() & i64::MAX as u64) as i64
-}
-
-fn is_current(path: &Path, known: &SourceState, title: Option<&str>) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    if metadata.len() != known.size || known.mtime == 0 {
-        return false;
-    }
-    known.mtime == source_stamp(&metadata, title)
-}
-
 pub struct QoderProvider {
     projects_dir: PathBuf,
 }
@@ -172,8 +148,6 @@ impl SessionProvider for QoderProvider {
         &self,
         known: &HashMap<String, SourceState>,
     ) -> Result<ScanOutcome, ProviderError> {
-        let mut to_parse = Vec::new();
-        let mut unchanged_source_paths = Vec::new();
         let titles = desktop::titles(&self.projects_dir).unwrap_or_else(|error| {
             log::warn!(
                 "Cannot read Qoder desktop titles for '{}': {error}",
@@ -181,35 +155,12 @@ impl SessionProvider for QoderProvider {
             );
             HashMap::new()
         });
-        for file in super::claude::project_transcripts(&self.projects_dir) {
-            let path = file.to_string_lossy();
-            let title = if crate::provider::util::subagents_ancestor(&file).is_some() {
-                parser::subagent_title(&file)
-            } else {
-                file.file_stem()
-                    .and_then(|id| id.to_str())
-                    .and_then(|id| titles.get(id))
-                    .cloned()
-            };
-            if known
-                .get(path.as_ref())
-                .is_some_and(|state| is_current(&file, state, title.as_deref()))
-            {
-                unchanged_source_paths.push(path.into_owned());
-            } else {
-                to_parse.push((file, title));
-            }
-        }
-        let parsed: Vec<ParsedSession> = to_parse
-            .into_par_iter()
-            .filter_map(|(path, title)| {
-                parser::parse_session_with_title(&path, TranscriptFormat::Qoder, title)
-            })
-            .collect();
-        Ok(ScanOutcome {
-            parsed,
-            unchanged_source_paths,
-        })
+        Ok(super::claude::scan_transcripts(
+            &self.projects_dir,
+            known,
+            TranscriptFormat::Qoder,
+            &titles,
+        ))
     }
 
     fn load_messages(
