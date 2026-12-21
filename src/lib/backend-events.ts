@@ -28,11 +28,21 @@ let sseSource: EventSource | null = null;
 
 function eventSource(): EventSource {
   if (sseSource === null) {
-    sseSource = new EventSource(withBackendToken("/api/events"));
-    sseSource.onerror = () => {
-      // EventSource auto-reconnects; log so a dead server is diagnosable.
+    const source = new EventSource(withBackendToken("/api/events"));
+    let closedWarning: number | undefined;
+    source.onerror = () => {
+      if (source.readyState === EventSource.CLOSED) {
+        // Chromium can report a closed stream just before pagehide on reload.
+        closedWarning = window.setTimeout(() => console.warn("backend event stream closed"), 0);
+        return;
+      }
       console.warn("backend event stream error (browser will retry)");
     };
+    window.addEventListener("pagehide", (event) => {
+      window.clearTimeout(closedWarning);
+      if (!event.persisted) source.close();
+    });
+    sseSource = source;
   }
   return sseSource;
 }

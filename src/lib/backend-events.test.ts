@@ -89,3 +89,41 @@ describe("backend event helpers", () => {
     }
   });
 });
+
+describe("headless event stream", () => {
+  it.each(["reload", "closed", "retry"])("reports only live connection failures during %s", async (scenario) => {
+    vi.resetModules();
+    vi.doMock("@/lib/runtime", () => ({ isTauriRuntime: false, withBackendToken: (path: string) => path }));
+    vi.useFakeTimers();
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { setTimeout, clearTimeout }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const close = vi.fn();
+    let source: MockSource;
+    class MockSource extends EventTarget {
+      static CLOSED = 2;
+      readyState = scenario === "retry" ? 0 : MockSource.CLOSED;
+      close = close;
+      onerror?: () => void;
+      constructor() {
+        super();
+        source = this;
+      }
+    }
+    vi.stubGlobal("EventSource", MockSource);
+    try {
+      const { listenBackendEvent } = await import("@/lib/backend-events");
+      const unlisten = await listenBackendEvent("maintenance-status", vi.fn());
+      source!.onerror?.();
+      if (scenario === "reload") window.dispatchEvent(new Event("pagehide"));
+      vi.runAllTimers();
+      expect(warn).toHaveBeenCalledTimes(scenario === "reload" ? 0 : 1);
+      expect(close).toHaveBeenCalledTimes(scenario === "reload" ? 1 : 0);
+      unlisten();
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      vi.doUnmock("@/lib/runtime");
+    }
+  });
+});
