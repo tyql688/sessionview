@@ -62,9 +62,13 @@ pub(super) fn handle_mode(entry: &Value, accum: &mut ScanAccum, timestamp: Optio
     if previous.as_deref() == Some(value) {
         return;
     }
+    let first = previous.is_none();
     *previous = Some(value.to_owned());
     flush_pending(&mut accum.state);
     append_system_message(&mut accum.state, format!("[mode] {value}"), timestamp);
+    if first {
+        accum.mode_context_end = accum.state.messages.len();
+    }
 }
 
 pub(super) fn handle_attachment(entry: &Value, state: &mut ParseState, timestamp: Option<String>) {

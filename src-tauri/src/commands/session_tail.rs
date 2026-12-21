@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::models::{Message, Provider, SessionMeta, TokenTotals};
+use crate::services::session_view::session_window_bounds;
 
 use super::AppState;
 use super::sessions::{
@@ -57,35 +58,32 @@ pub(super) fn try_tail_fast_path(
         return Ok(None);
     }
 
-    let target_messages = limit.max(offset.unsigned_abs() as usize).max(1);
+    let total = meta.message_count as usize;
+    let (start, end) = session_window_bounds(total, offset, limit);
+    let target_messages = total - start;
+    if target_messages == 0 {
+        return Ok(None);
+    }
     let path = PathBuf::from(&meta.source_path);
     // Run the provider's tail parser (resolved above). It returns the
     // common shape — messages + parse warnings — projected from each
     // provider's distinct result type by the adapter in `tail_parser_for`.
-    let (tail_messages, parse_warning_count, images) = match parse_tail(&path, target_messages) {
+    let (mut tail_messages, parse_warning_count, images) = match parse_tail(&path, target_messages)
+    {
         Some(tail) => tail,
         None => return Ok(None),
     };
     if crate::services::load_cancel::is_canceled() {
         return Err(canceled_error());
     }
+    // Metadata and tool records can occupy most of the scanned lines.
+    // Only a complete suffix can satisfy the same bounds as the full parse.
+    if tail_messages.len() != target_messages {
+        return Ok(None);
+    }
+    tail_messages.truncate(end - start);
     crate::services::image_cache::ImageCacheService::new(state.db.data_dir())
         .cache_embedded(&tail_messages, &images)?;
-
-    // Trust the DB's stored message count when we have it — it's what
-    // the indexer wrote after the last full parse. Falls back to the
-    // tail-length so the window slicing math still works for sessions
-    // that haven't been indexed yet.
-    let stored_total = meta.message_count as usize;
-    let tail_len = tail_messages.len();
-    let total = stored_total.max(tail_len);
-
-    let from_end = offset.unsigned_abs() as usize;
-    let want = from_end.max(limit);
-    let visible_in_tail = want.min(tail_len);
-    let slice_start = tail_len.saturating_sub(visible_in_tail);
-    let slice = tail_messages[slice_start..tail_len].to_vec();
-    let window_start = total.saturating_sub(visible_in_tail);
 
     // Token totals from the indexer are authoritative for the visible
     // window; the tail parse doesn't see the historical token-usage
@@ -97,8 +95,8 @@ pub(super) fn try_tail_fast_path(
 
     Ok(Some(SessionMessagesWindow {
         total,
-        start: window_start,
-        messages: slice,
+        start,
+        messages: tail_messages,
         parse_warning_count,
         token_totals,
     }))

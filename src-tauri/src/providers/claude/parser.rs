@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -112,6 +112,8 @@ struct ScanAccum {
     /// (Claude Code emits `mode: normal` on essentially every turn).
     last_mode: Option<String>,
     last_permission_mode: Option<String>,
+    /// In a partial read each mode's first occurrence needs earlier context.
+    mode_context_end: usize,
 }
 
 impl ScanAccum {
@@ -147,6 +149,7 @@ impl ScanAccum {
             git_branch: None,
             last_mode: Some("normal".to_string()),
             last_permission_mode: None,
+            mode_context_end: 0,
         }
     }
 }
@@ -620,24 +623,8 @@ pub struct ClaudeTailResult {
     pub last_timestamp: Option<String>,
 }
 
-/// Parse only the tail of a Claude session file — the last
-/// `target_messages` (or so) emitted messages — by mmap'ing the file
-/// and seeking the BufReader past the byte offset of the first line
-/// we care about.
-///
-/// Trade-offs vs the full-file parser:
-/// - **Cross-line tool merging is best-effort.** A `tool_result` line
-///   in the tail whose matching `tool_use` was earlier in the file
-///   surfaces as a standalone (unmerged) tool message. The background
-///   full-parse promote pass replaces the cache with the merged version
-///   once it completes, so the imperfect tail is short-lived.
-/// - **No title / project_path / metadata computation.** The caller
-///   already has `SessionMeta` from the DB; this function returns only
-///   the message slice + parse warnings.
-/// - **No cancellation check inside the byte-offset scan.** mmap walk
-///   is O(small constant) — usually a few hundred KB of trailing bytes
-///   — so there's nothing meaningful to cancel before the dispatch
-///   loop is entered.
+/// Read the newest messages from the indexed transcript. A tool result
+/// without its call in a partial read needs the full parser to place it.
 pub(crate) fn parse_session_tail(path: &Path, target_messages: usize) -> Option<ClaudeTailResult> {
     parse_session_tail_for(path, target_messages, TranscriptFormat::Claude)
 }
@@ -647,41 +634,35 @@ pub(crate) fn parse_session_tail_for(
     target_messages: usize,
     format: TranscriptFormat,
 ) -> Option<ClaudeTailResult> {
-    // Pull a small extra buffer above the requested window so a tool
-    // call/result pair that happens to span the cut boundary has a
-    // reasonable chance of landing fully inside the parsed range.
-    let safety_buffer = target_messages / 4 + 50;
-    let scan_lines = target_messages.saturating_add(safety_buffer);
-    let (reader, _) = open_tail_reader(path, scan_lines, format.provider().key())?;
-
+    // A single message may span multiple content blocks, request metadata
+    // and tool results. Bound the read to the snapshot used to find the offset.
+    let scan_lines = target_messages.saturating_mul(4).saturating_add(50);
+    let (reader, window) = open_tail_reader(path, scan_lines, format.provider().key())?;
+    let reader = reader.take(window.file_size - window.start_offset);
     let mut accum = ScanAccum::new(format);
-    match scan_jsonl_lines(reader, path, &mut accum) {
-        ScanOutcome::Completed => {}
-        ScanOutcome::Canceled => return None,
+    if !window.covers_whole_file {
+        accum.last_mode = None;
     }
-
-    flush_pending(&mut accum.state);
-    flush_pending_tool_results(&mut accum.state);
-
-    if accum.state.messages.is_empty() {
-        // Returning None makes `try_claude_tail_fast_path` fall back to
-        // the full-file parse. Most often this happens for very small
-        // sessions where the tail window covered only metadata lines
-        // (summary / custom-title), so the full parse is cheap anyway.
-        log::debug!(
-            "{format:?} tail parse produced no messages for '{}'; falling back to full parse",
-            path.display()
-        );
+    if matches!(
+        scan_jsonl_lines(reader, path, &mut accum),
+        ScanOutcome::Canceled
+    ) {
         return None;
     }
 
-    // Trim to exactly `target_messages` — we deliberately over-scan so
-    // tool merging at the boundary works, but the caller asked for
-    // a specific window size.
-    let len = accum.state.messages.len();
-    if len > target_messages {
-        accum.state.messages.drain(0..(len - target_messages));
+    flush_pending(&mut accum.state);
+    if !window.covers_whole_file && !accum.state.pending_tool_results_by_use_id.is_empty() {
+        return None;
     }
+    flush_pending_tool_results(&mut accum.state);
+    if accum.state.messages.is_empty() {
+        return None;
+    }
+    let trim = accum.state.messages.len().saturating_sub(target_messages);
+    if !window.covers_whole_file && trim < accum.mode_context_end {
+        return None;
+    }
+    accum.state.messages.drain(..trim);
 
     Some(ClaudeTailResult {
         embedded_images: accum.state.embedded_images,

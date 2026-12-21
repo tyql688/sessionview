@@ -659,6 +659,44 @@ fn parse_session_file_surfaces_async_agent_status() {
 }
 
 #[test]
+fn partial_tail_requires_context_for_a_visible_permission_mode() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("session.jsonl");
+    let mode = r#"{"type":"permission-mode","permissionMode":"plan"}"#;
+    let prompt = r#"{"type":"user","message":{"content":"start"}}"#;
+    let latest = r#"{"type":"user","message":{"content":"continue"}}"#;
+    let metadata = "{\"type\":\"attachment\"}\n".repeat(200);
+    fs::write(
+        &file,
+        format!("{mode}\n{prompt}\n{metadata}{mode}\n{latest}\n"),
+    )
+    .unwrap();
+    let parsed = parse_session_file(&file).unwrap();
+    assert_eq!(parsed.messages.len(), 3);
+    assert_eq!(parsed.messages[1].content, "start");
+    assert!(parse_session_tail(&file, 2).is_none());
+    assert_eq!(
+        parse_session_tail(&file, 1).unwrap().messages[0].content,
+        "continue"
+    );
+}
+
+#[test]
+fn partial_tail_defers_tool_results_whose_call_is_outside_the_window() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("session.jsonl");
+    let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"read-1","name":"Read","input":{}}]}}"#;
+    let result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read-1","content":"file contents"}]}}"#;
+    let answer =
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"finished"}]}}"#;
+    let metadata = "{\"type\":\"attachment\"}\n".repeat(200);
+    fs::write(&file, format!("{call}\n{metadata}{result}\n{answer}\n")).unwrap();
+    let parsed = parse_session_file(&file).unwrap();
+    assert_eq!(parsed.messages.last().unwrap().content, "finished");
+    assert!(parse_session_tail(&file, 1).is_none());
+}
+
+#[test]
 fn parse_session_tail_returns_only_the_last_n_messages() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("session.jsonl");
