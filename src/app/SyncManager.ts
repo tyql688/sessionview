@@ -18,6 +18,7 @@ export interface SyncCallbacks {
 }
 
 export function createSyncManager(callbacks: SyncCallbacks) {
+  let startup: Promise<void> | undefined;
   let syncInFlight = false;
   let pendingFullSync = false;
 
@@ -123,7 +124,7 @@ export function createSyncManager(callbacks: SyncCallbacks) {
   }
 
   /** Load cached tree immediately, then reindex in background. */
-  async function coldStart() {
+  async function runColdStart() {
     // Show cached data instantly so the user doesn't stare at a spinner
     let cacheHit = false;
     try {
@@ -152,6 +153,12 @@ export function createSyncManager(callbacks: SyncCallbacks) {
     syncFromDisk,
     syncProviders,
     refreshTree,
-    coldStart,
+    coldStart() {
+      // StrictMode can replay the mount effect while the initial scan is running.
+      startup ??= runColdStart().finally(() => {
+        startup = undefined;
+      });
+      return startup;
+    },
   };
 }
