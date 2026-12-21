@@ -77,6 +77,7 @@
     "agent": "Agent",
     "duration": "Duration",
     "parseWarningBadge": "{count} parse warning(s)",
+    "qoderUsageHint": "When Qoder records zero counts, token and cache reads are estimated from visible text.",
     "parseWarningTooltip": "{count} line(s) could not be parsed and were skipped — the rest of the session is intact",
     "copyResumeCommand": "Copy resume command",
     "analytics": "Session analytics"
@@ -122,6 +123,7 @@
     "favoriteAdded": "Added to favorites",
     "favoriteRemoved": "Removed from favorites",
     "favoriteFailed": "Failed to toggle favorite",
+    "qoderResumeRequested": "Requested to open the session in Qoder",
     "resumed": "Session resumed in terminal",
     "resumeFailed": "Failed to resume session",
     "idCopied": "Session ID copied",

@@ -347,7 +347,7 @@ export function SessionView(props: { session: SessionRef; active: boolean }) {
   const handleResume = async () => {
     try {
       await resumeSession(props.session.id, terminalApp);
-      toast(t("toast.resumed"));
+      toast(t(props.session.provider === "qoder" ? "toast.qoderResumeRequested" : "toast.resumed"));
     } catch (_e) {
       toastError(t("toast.resumeFailed"));
     }

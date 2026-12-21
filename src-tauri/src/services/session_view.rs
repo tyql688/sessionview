@@ -287,36 +287,9 @@ pub(crate) fn session_window_bounds(total: usize, offset: i64, limit: usize) -> 
 }
 
 pub(crate) fn subagent_meta_title(source_path: &str) -> Option<String> {
-    let meta_path = Path::new(source_path).with_extension("meta.json");
-    if !meta_path.exists() {
-        return None;
-    }
-    let content = match std::fs::read_to_string(&meta_path) {
-        Ok(content) => content,
-        Err(error) => {
-            log::warn!(
-                "failed to read Claude subagent meta '{}': {error}",
-                meta_path.display()
-            );
-            return None;
-        }
-    };
-    let json: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(json) => json,
-        Err(error) => {
-            log::warn!(
-                "failed to parse Claude subagent meta '{}': {error}",
-                meta_path.display()
-            );
-            return None;
-        }
-    };
-    json.get("description")
-        .or_else(|| json.get("agentType"))
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+    crate::providers::claude::parser::subagent_title(Path::new(source_path))
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty())
 }
 
 #[cfg(test)]

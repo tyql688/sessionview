@@ -870,6 +870,7 @@ fn pdf_tool_result_preserves_the_file_reference_and_sibling_text() {
         Some(
             &serde_json::json!({"type":"pdf","file":{"filePath":"/tmp/report.pdf","base64":"JVBERg=="}}),
         ),
+        None,
     );
     assert!(!rendered.is_raw);
     assert!(rendered.text.contains("/tmp/report.pdf") && rendered.text.contains("page one"));

@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use serde_json::Value;
 
 use crate::models::TokenUsage;
+use crate::provider::EmbeddedImages;
 use crate::provider::util::RenderedToolOutput;
 use crate::tool_metadata::ToolResultFacts;
 
@@ -138,11 +139,17 @@ pub(super) fn extract_token_usage(value: &Value) -> Option<TokenUsage> {
 /// Extract text content from a message object.
 /// The `content` field can be a string or an array of typed blocks.
 /// Handles both "text" and "tool_use" content blocks.
-pub(super) fn extract_message_content(message: &Value) -> String {
-    extract_content(message.get("content"))
+pub(super) fn extract_message_content(
+    message: &Value,
+    images: Option<&mut EmbeddedImages>,
+) -> String {
+    extract_content(message.get("content"), images)
 }
 
-pub(super) fn extract_content(content: Option<&Value>) -> String {
+pub(super) fn extract_content(
+    content: Option<&Value>,
+    mut images: Option<&mut EmbeddedImages>,
+) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(arr)) => {
@@ -180,7 +187,11 @@ pub(super) fn extract_content(content: Option<&Value>) -> String {
                         }
                     }
                     "image" => {
-                        image_block_count += 1;
+                        if let Some(images) = images.as_deref_mut() {
+                            parts.push(inline_image_marker(item, images));
+                        } else {
+                            image_block_count += 1;
+                        }
                     }
                     other => {
                         log::debug!(
@@ -202,6 +213,30 @@ pub(super) fn extract_content(content: Option<&Value>) -> String {
     }
 }
 
+/// Keep the original block position even when the image cannot be decoded.
+fn inline_image_marker(item: &Value, images: &mut EmbeddedImages) -> String {
+    let source = &item["source"];
+    match source["type"].as_str() {
+        Some("url") => {
+            if let Some(url) = source["url"].as_str().map(str::trim)
+                && (url.starts_with("https://")
+                    || url.starts_with("http://")
+                    || url.starts_with("data:image/"))
+                && !url.contains([']', '\n', '\r'])
+            {
+                return images.image_marker(url);
+            }
+        }
+        Some("base64") | None => {
+            if let Some(key) = source["data"].as_str().and_then(|data| images.source(data)) {
+                return format!("[Image: source: {key}]");
+            }
+        }
+        Some(other) => log::warn!("unknown Qoder image type '{other}'"),
+    }
+    "[Image]".to_owned()
+}
+
 /// Check if a "user" message is actually a tool_result turn.
 /// In the Anthropic API, tool results are sent as user-role messages
 /// with content blocks of type "tool_result".
@@ -219,6 +254,7 @@ pub(super) fn is_tool_result_message(message: &Value) -> bool {
 pub(super) fn extract_tool_result_content(
     result: &Value,
     tool_result: Option<&Value>,
+    mut images: Option<&mut EmbeddedImages>,
 ) -> RenderedToolOutput {
     match result.get("content") {
         Some(Value::String(s)) => RenderedToolOutput::rendered(s.clone()),
@@ -233,6 +269,9 @@ pub(super) fn extract_tool_result_content(
                             continue;
                         };
                         parts.push(t.to_string());
+                    }
+                    Some("image") if let Some(images) = images.as_deref_mut() => {
+                        parts.push(inline_image_marker(item, images));
                     }
                     Some("image") => {
                         let source = item.get("source");
@@ -316,7 +355,10 @@ pub(super) fn extract_tool_result_content(
                     None => unsupported = true,
                 }
             }
-            if unsupported {
+            if unsupported && images.is_some() {
+                log::warn!("skipping unsupported Qoder tool result blocks");
+                RenderedToolOutput::rendered(parts.join("\n"))
+            } else if unsupported {
                 RenderedToolOutput::raw(serde_json::to_string(arr).unwrap_or_default())
             } else {
                 RenderedToolOutput::rendered(parts.join("\n"))

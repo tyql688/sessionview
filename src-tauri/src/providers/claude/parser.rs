@@ -13,21 +13,41 @@ use crate::provider::ParsedSession;
 use crate::provider::util::{
     parse_rfc3339_timestamp, project_name_from_path, session_title, subagents_ancestor,
 };
+use crate::providers::qoder::usage::QoderUsage;
 
 mod assistant;
 mod content;
 mod handlers;
 mod requestless;
+mod system;
 mod text_clean;
 
 use handlers::{
     flush_pending, flush_pending_tool_results, handle_mode, handle_pr_link, handle_summary,
-    handle_system_message, handle_user_message, preserves_pending_user_message,
+    handle_user_message, preserves_pending_user_message,
 };
+use system::handle_system_message;
+
+/// Wire format of the session log shared by Claude Code and Qoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TranscriptFormat {
+    Claude,
+    Qoder,
+}
+
+impl TranscriptFormat {
+    pub(crate) fn provider(self) -> Provider {
+        match self {
+            Self::Claude => Provider::Claude,
+            Self::Qoder => Provider::Qoder,
+        }
+    }
+}
 
 /// Shared mutable state threaded through the per-message-type handlers.
 struct ParseState {
     embedded_images: crate::provider::EmbeddedImages,
+    format: TranscriptFormat,
     messages: Vec<Message>,
     response_chains: requestless::ResponseChains,
     assistant_blocks: HashMap<String, Option<usize>>,
@@ -39,11 +59,18 @@ struct ParseState {
     tool_use_id_map: crate::provider::util::ToolCallPairer,
     assistant_tool_indices_by_uuid: HashMap<String, Vec<usize>>,
     pending_tool_results_by_use_id: HashMap<String, PendingToolResult>,
+    qoder: QoderUsage,
     /// Count of per-line parse warnings: malformed JSONL lines or JSON fields
     /// the parser had to skip to keep the rest of the session usable. File-
     /// level failures are surfaced through `load_messages` as `ProviderError::Parse`
     /// instead; this only tracks recoverable, line-scoped issues.
     parse_warning_count: u32,
+}
+
+impl ParseState {
+    fn inline_images(&mut self) -> Option<&mut crate::provider::EmbeddedImages> {
+        (self.format == TranscriptFormat::Qoder).then_some(&mut self.embedded_images)
+    }
 }
 
 struct PendingToolResult {
@@ -88,10 +115,11 @@ struct ScanAccum {
 }
 
 impl ScanAccum {
-    fn new() -> Self {
+    fn new(format: TranscriptFormat) -> Self {
         Self {
             state: ParseState {
                 embedded_images: Default::default(),
+                format,
                 messages: Vec::new(),
                 response_chains: requestless::ResponseChains::default(),
                 assistant_blocks: HashMap::new(),
@@ -103,6 +131,7 @@ impl ScanAccum {
                 tool_use_id_map: crate::provider::util::ToolCallPairer::default(),
                 assistant_tool_indices_by_uuid: HashMap::new(),
                 pending_tool_results_by_use_id: HashMap::new(),
+                qoder: QoderUsage::default(),
                 parse_warning_count: 0,
             },
             summary_text: None,
@@ -201,6 +230,40 @@ fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -
                 "user" => {
                     handle_user_message(&entry, &mut accum.state, timestamp);
                 }
+                "assistant"
+                    if accum.state.format == TranscriptFormat::Qoder
+                        && (entry["isApiErrorMessage"] == true
+                            || entry["message"]["model"] == "<synthetic>") =>
+                {
+                    flush_pending(&mut accum.state);
+                    let content = content::extract_message_content(&entry["message"], None);
+                    let content = if content.trim().is_empty() {
+                        entry["errorFallbackMessage"]
+                            .as_str()
+                            .or_else(|| entry["error"].as_str())
+                    } else {
+                        Some(content.as_str())
+                    };
+                    let label = if entry["isApiErrorMessage"] == true {
+                        "api_error"
+                    } else {
+                        "informational"
+                    };
+                    if let Some(content) = content.filter(|s| !s.trim().is_empty()) {
+                        system::append_system_message(
+                            &mut accum.state,
+                            format!("[{label}] {content}"),
+                            timestamp,
+                        );
+                    } else {
+                        log::warn!(
+                            "empty Qoder diagnostic in '{}' line {line_no}",
+                            path.display()
+                        );
+                        accum.state.parse_warning_count =
+                            accum.state.parse_warning_count.saturating_add(1);
+                    }
+                }
                 "assistant" => {
                     if accum.model.is_none()
                         && let Some(m) = entry
@@ -218,6 +281,19 @@ fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -
                 }
                 "system" => {
                     handle_system_message(&entry, &mut accum.state, timestamp);
+                }
+                // Qoder writes the session's configured model here; keep it
+                // as the model in effect for records that name none.
+                "runtime-config" if accum.state.format == TranscriptFormat::Qoder => {
+                    flush_pending(&mut accum.state);
+                    if let Some(model) = entry
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty())
+                    {
+                        accum.state.qoder.set_model(model);
+                    }
                 }
                 // Current Claude Code writes `customTitle` / `aiTitle`;
                 // `title` is kept as a legacy fallback key.
@@ -290,7 +366,45 @@ fn parent_id_from_path(path: &Path) -> Option<String> {
     Some(session_dir.file_name()?.to_str()?.to_string())
 }
 
+pub(crate) fn subagent_title(path: &Path) -> Option<String> {
+    let meta_path = path.with_extension("meta.json");
+    let meta_content = match fs::read_to_string(&meta_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            log::warn!(
+                "failed to read subagent meta '{}': {error}",
+                meta_path.display()
+            );
+            return None;
+        }
+    };
+    let meta_json: Value = match serde_json::from_str(&meta_content) {
+        Ok(json) => json,
+        Err(error) => {
+            log::warn!(
+                "failed to parse subagent meta '{}': {error}",
+                meta_path.display()
+            );
+            return None;
+        }
+    };
+    meta_json
+        .get("description")
+        .or_else(|| meta_json.get("agentType"))
+        .and_then(|d| d.as_str())
+        .map(|s| s.to_string())
+}
+
 pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
+    parse_session_file_for(path, TranscriptFormat::Claude)
+}
+
+/// Parse one transcript in the given tool's Claude-format dialect.
+pub(crate) fn parse_session_file_for(
+    path: &PathBuf,
+    format: TranscriptFormat,
+) -> Option<ParsedSession> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) => {
@@ -314,39 +428,19 @@ pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
     let file_size = metadata.len();
 
     let reader = BufReader::new(file);
-    let mut accum = ScanAccum::new();
+    let mut accum = ScanAccum::new(format);
     let parent_id = parent_id_from_path(path);
-    let subagent_title = parent_id.as_ref().and_then(|_| {
-        let meta_path = path.with_extension("meta.json");
-        if !meta_path.exists() {
-            return None;
+    let subagent_title = parent_id.as_ref().and_then(|_| subagent_title(path));
+    let source_mtime = match format {
+        TranscriptFormat::Claude => metadata
+            .modified()
+            .ok()
+            .and_then(crate::provider::system_time_to_epoch_seconds)
+            .unwrap_or(0),
+        TranscriptFormat::Qoder => {
+            crate::providers::qoder::source_stamp(&metadata, subagent_title.as_deref())
         }
-        let meta_content = match fs::read_to_string(&meta_path) {
-            Ok(content) => content,
-            Err(error) => {
-                log::warn!(
-                    "failed to read Claude subagent meta '{}': {error}",
-                    meta_path.display()
-                );
-                return None;
-            }
-        };
-        let meta_json: Value = match serde_json::from_str(&meta_content) {
-            Ok(json) => json,
-            Err(error) => {
-                log::warn!(
-                    "failed to parse Claude subagent meta '{}': {error}",
-                    meta_path.display()
-                );
-                return None;
-            }
-        };
-        meta_json
-            .get("description")
-            .or_else(|| meta_json.get("agentType"))
-            .and_then(|d| d.as_str())
-            .map(|s| s.to_string())
-    });
+    };
     match scan_jsonl_lines(reader, path, &mut accum) {
         ScanOutcome::Completed => {}
         ScanOutcome::Canceled => return None,
@@ -367,7 +461,7 @@ pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
     let cwd = accum.cwd;
     // Subagent files detected by path are always sidechains.
     let is_sidechain = accum.is_sidechain || parent_id.is_some();
-    let model = accum.model;
+    let model = accum.model.or(state.qoder.active_model);
     let cc_version = accum.cc_version;
     let git_branch = accum.git_branch;
 
@@ -462,7 +556,7 @@ pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
 
     let meta = crate::models::SessionMeta {
         id: session_id,
-        provider: Provider::Claude,
+        provider: format.provider(),
         title,
         project_path,
         project_name,
@@ -483,12 +577,6 @@ pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
         cache_write_tokens: 0,
     };
 
-    let source_mtime = metadata
-        .modified()
-        .ok()
-        .and_then(crate::provider::system_time_to_epoch_seconds)
-        .unwrap_or(0);
-
     Some(ParsedSession {
         embedded_images: state.embedded_images,
         meta,
@@ -496,7 +584,7 @@ pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
         content_text,
         parse_warning_count: state.parse_warning_count,
         child_session_ids: Vec::new(),
-        usage_events: Vec::new(),
+        usage_events: state.qoder.events,
         source_mtime,
     })
 }
@@ -525,19 +613,30 @@ pub struct ClaudeTailResult {
 /// - **No title / project_path / metadata computation.** The caller
 ///   already has `SessionMeta` from the DB; this function returns only
 ///   the message slice + parse warnings.
+/// - Qoder estimates require a complete context. A partial tail keeps
+///   recorded usage and resumes estimation at a compaction boundary.
 /// - **No cancellation check inside the byte-offset scan.** mmap walk
 ///   is O(small constant) — usually a few hundred KB of trailing bytes
 ///   — so there's nothing meaningful to cancel before the dispatch
 ///   loop is entered.
 pub(crate) fn parse_session_tail(path: &Path, target_messages: usize) -> Option<ClaudeTailResult> {
+    parse_session_tail_for(path, target_messages, TranscriptFormat::Claude)
+}
+
+pub(crate) fn parse_session_tail_for(
+    path: &Path,
+    target_messages: usize,
+    format: TranscriptFormat,
+) -> Option<ClaudeTailResult> {
     // Pull a small extra buffer above the requested window so a tool
     // call/result pair that happens to span the cut boundary has a
     // reasonable chance of landing fully inside the parsed range.
     let safety_buffer = target_messages / 4 + 50;
     let scan_lines = target_messages.saturating_add(safety_buffer);
-    let (reader, _window) = open_tail_reader(path, scan_lines, "Claude")?;
+    let (reader, window) = open_tail_reader(path, scan_lines, format.provider().key())?;
 
-    let mut accum = ScanAccum::new();
+    let mut accum = ScanAccum::new(format);
+    accum.state.qoder.partial_context = !window.covers_whole_file;
     match scan_jsonl_lines(reader, path, &mut accum) {
         ScanOutcome::Completed => {}
         ScanOutcome::Canceled => return None,

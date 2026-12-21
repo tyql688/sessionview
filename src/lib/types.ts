@@ -14,6 +14,7 @@ type ProviderValues = [
   "mcode",
   "copilot",
   "commandcode",
+  "qoder",
 ];
 
 export type Provider = ProviderValues[number];

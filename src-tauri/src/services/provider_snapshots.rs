@@ -49,11 +49,18 @@ impl<'a> ProviderSnapshotService<'a> {
 }
 
 fn snapshot_path_info(paths: &[PathBuf]) -> (String, bool) {
-    let Some(path) = common_source_root(paths).or_else(|| paths.first().cloned()) else {
-        return (String::new(), false);
+    let existing: Vec<_> = paths.iter().filter(|path| path.exists()).cloned().collect();
+    let available = !existing.is_empty();
+    let roots = if available {
+        existing.as_slice()
+    } else {
+        paths
     };
-
-    (path.to_string_lossy().to_string(), path.exists())
+    let path = common_source_root(roots).or_else(|| roots.first().cloned());
+    (
+        path.map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+        available,
+    )
 }
 
 fn common_source_root(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -106,6 +113,18 @@ mod tests {
     }
 
     #[test]
+    fn qoder_snapshot_uses_the_existing_projects_directory_in_an_extra_home() {
+        let temp = TempDir::new().unwrap();
+        let primary = temp.path().join("primary/.qoder/projects");
+        let extra = temp.path().join("extra/.qoder/projects");
+        std::fs::create_dir_all(&extra).unwrap();
+        assert_eq!(
+            snapshot_path_info(&[primary, extra.clone()]),
+            (extra.to_string_lossy().into_owned(), true)
+        );
+    }
+
+    #[test]
     fn list_returns_all_providers_in_snapshot_order() {
         let dir = TempDir::new().unwrap();
         let db = Database::open(dir.path()).unwrap();
@@ -133,6 +152,7 @@ mod tests {
                 Provider::Mcode,
                 Provider::Copilot,
                 Provider::CommandCode,
+                Provider::Qoder,
             ]
         );
         assert_eq!(snapshots.len(), Provider::all().len());

@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::models::{Message, MessageRole, Provider, TokenUsage};
+use crate::models::{Message, MessageRole, TokenUsage};
 use crate::tool_metadata::{ToolCallFacts, build_tool_metadata, enrich_tool_metadata};
 
 use super::ParseState;
@@ -29,27 +29,49 @@ pub(super) fn handle_assistant_message(
         .and_then(|m| m.as_str())
         .map(|s| s.to_string());
 
+    let usage = extract_token_usage(&msg["usage"]);
+    let qoder = state.format == super::TranscriptFormat::Qoder;
+    let id = msg["id"].as_str().filter(|id| !id.is_empty());
+    if qoder
+        && let Some(id) = id
+        && state
+            .qoder
+            .update_closed_call(id, usage.as_ref(), &mut state.messages)
+    {
+        return;
+    }
     let block = dedup_hash_from_entry(entry);
     let previous = block
         .as_ref()
         .and_then(|key| state.assistant_blocks.get(key))
         .copied();
+    let start = state.messages.len();
     let mut target = match previous {
         Some(target) => target,
         None => {
-            let start = state.messages.len();
             render_assistant_content(entry, msg, state, &timestamp, &per_message_model);
             (start..state.messages.len())
                 .rev()
                 .find(|&i| state.messages[i].role != MessageRole::System)
         }
     };
-    let usage = extract_token_usage(&msg["usage"]);
-    let response = unique_hash_from_entry(entry).or_else(|| {
-        usage
-            .as_ref()
-            .and_then(|u| state.response_chains.usage_key(entry, u))
-    });
+    let (usage, response) = if qoder {
+        let usage = state.qoder.record_call(
+            msg,
+            &state.messages[start..],
+            timestamp.as_deref(),
+            usage,
+            target.unwrap_or(state.messages.len()),
+        );
+        (usage, id.map(str::to_owned))
+    } else {
+        let response = unique_hash_from_entry(entry).or_else(|| {
+            usage
+                .as_ref()
+                .and_then(|u| state.response_chains.usage_key(entry, u))
+        });
+        (usage, response)
+    };
     if let Some(usage) = usage {
         target = Some(attach_usage(
             state,
@@ -62,6 +84,9 @@ pub(super) fn handle_assistant_message(
     }
     if let Some(block) = block {
         state.assistant_blocks.insert(block, target);
+    }
+    if qoder {
+        return;
     }
     for (i, advisor) in msg
         .pointer("/usage/iterations")
@@ -150,7 +175,7 @@ fn render_assistant_content(
                     let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
                     let use_id = item.get("id").and_then(|i| i.as_str());
                     let metadata = build_tool_metadata(ToolCallFacts {
-                        provider: Provider::Claude,
+                        provider: state.format.provider(),
                         raw_name: name,
                         input: item.get("input"),
                         call_id: use_id,
@@ -229,7 +254,7 @@ fn render_assistant_content(
         }
     } else {
         // content is a plain string
-        let text = extract_message_content(msg);
+        let text = extract_message_content(msg, state.inline_images());
         if !text.trim().is_empty() {
             state.content_parts.push(text.clone());
             state.messages.push(Message {

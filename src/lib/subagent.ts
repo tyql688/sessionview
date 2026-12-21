@@ -1,7 +1,11 @@
 import type { Message, SessionMeta, SessionRef, ToolMetadata, TreeNode } from "@/lib/types";
 
-export function resumesClaudeParent(session: Pick<TreeNode, "id" | "provider" | "is_sidechain">): boolean {
-  return session.provider === "claude" && session.is_sidechain === true && session.id.startsWith("agent-");
+export function resumesParentSession(session: Pick<TreeNode, "id" | "provider" | "is_sidechain">): boolean {
+  return (
+    (session.provider === "claude" || session.provider === "qoder") &&
+    session.is_sidechain === true &&
+    session.id.startsWith("agent-")
+  );
 }
 
 /** Providers whose subagents are indexed as openable child sessions.
@@ -19,6 +23,7 @@ export const SUBAGENT_FILE_PROVIDERS = new Set([
   "copilot",
   "commandcode",
   "dsh",
+  "qoder",
 ]);
 
 /**

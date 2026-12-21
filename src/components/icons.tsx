@@ -8,6 +8,7 @@ import Grok from "@lobehub/icons-static-svg/icons/grok.svg?react";
 import Kimi from "@lobehub/icons-static-svg/icons/kimi.svg?react";
 import Minimax from "@lobehub/icons-static-svg/icons/minimax-color.svg?react";
 import OpenCode from "@lobehub/icons-static-svg/icons/opencode.svg?react";
+import Qoder from "@lobehub/icons-static-svg/icons/qoder-color.svg?react";
 import type { JSX } from "react";
 import type { Provider } from "@/lib/types";
 import { getProviderColor } from "@/stores/providerSnapshots";
@@ -93,6 +94,7 @@ const PROVIDER_ICONS: Record<Provider, (size: number) => JSX.Element> = {
   mcode: (size) => <Minimax width={size} height={size} />,
   copilot: (size) => <Copilot width={size} height={size} />,
   commandcode: (size) => <CommandCodeIcon size={size} />,
+  qoder: (size) => <Qoder width={size} height={size} />,
 };
 
 export function ProviderIcon(props: { provider: Provider; size?: number }) {

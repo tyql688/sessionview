@@ -76,6 +76,7 @@ describe("providerSnapshots store", () => {
       "mcode",
       "copilot",
       "commandcode",
+      "qoder",
     ]);
   });
 

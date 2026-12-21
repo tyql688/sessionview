@@ -74,8 +74,11 @@ SessionView currently reads local history from:
 - MiniMax Code
 - GitHub Copilot CLI
 - Command Code
+- Qoder
 
 When a tool exposes enough information, SessionView can also resume the selected session in the matching terminal agent. CC-Mirror follows its configured variant. Parsing depth depends on what each tool records locally, but SessionView normalizes messages, tool calls, reasoning/thinking blocks, token usage, images, and child sessions wherever the source data exposes them.
+
+On macOS, Resume opens a local Qoder task in the installed desktop app. The CLI command is available separately. Subagents resume their parent session. Qoder usage uses recorded counts when available. For calls with zeroed counters, SessionView estimates tokens from visible text and counts the previous prompt as a cache read for up to five minutes on the same model.
 
 ## Install
 
@@ -116,7 +119,7 @@ must then carry the token).
 SESSIONVIEW_EXTRA_HOMES=/mnt/c/Users/<you> npx sessionview
 ```
 
-It is a PATH-style list of absolute paths (`:`-separated; `;` on Windows), read once at startup. Each extra home is read at every tool's default location (`.claude`, `.codex`, `.dsh`, …; OpenCode under `AppData/Local` or `.local/share`); per-tool overrides such as `$DSH_HOME`, `$COPILOT_HOME`, or `$MINIMAX_DATA_DIR` apply to your own home only. A session present in more than one home is indexed once. Set the variable for every SessionView process sharing the index — a process without it keeps the other homes' sessions but no longer refreshes them.
+It is a PATH-style list of absolute paths (`:`-separated; `;` on Windows), read once at startup. Each extra home is read at every tool's default location (`.claude`, `.codex`, `.dsh`, …; OpenCode under `AppData/Local` or `.local/share`); per-tool overrides such as `$DSH_HOME`, `$COPILOT_HOME`, `$MINIMAX_DATA_DIR`, or `$QODER_CONFIG_DIR` apply to your own home only. A session present in more than one home is indexed once. Set the variable for every SessionView process sharing the index — a process without it keeps the other homes' sessions but no longer refreshes them.
 
 ## Quick Start
 

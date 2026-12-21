@@ -54,6 +54,18 @@ pub(crate) fn launch_terminal(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn open_qoder(url: &str) -> anyhow::Result<()> {
+    let status = Command::new("/usr/bin/open")
+        .args(["-b", "com.qoder.app", url])
+        .status()
+        .context("Failed to open Qoder for macOS")?;
+    if !status.success() {
+        anyhow::bail!("Qoder could not open the requested session");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn launch_macos_terminal(command: &str, cwd: Option<&str>) -> anyhow::Result<()> {
     let full_command = build_shell_command(command, cwd);
     let escaped = escape_osascript(&full_command);
@@ -289,7 +301,7 @@ fn build_shell_command(command: &str, cwd: Option<&str>) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn shell_escape(value: &str) -> String {
+pub(crate) fn shell_escape(value: &str) -> String {
     // Single-quote wrapping is the POSIX-safe approach: only ' needs escaping
     let escaped = value.replace('\'', "'\\''");
     format!("'{escaped}'")

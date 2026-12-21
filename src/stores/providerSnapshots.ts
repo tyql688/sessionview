@@ -132,6 +132,15 @@ const FALLBACK_PROVIDER_SNAPSHOTS: Record<Provider, ProviderSnapshot> = {
     exists: false,
     session_count: 0,
   },
+  qoder: {
+    key: "qoder",
+    label: "Qoder",
+    color: "var(--qoder)",
+    sort_order: 16,
+    path: "",
+    exists: false,
+    session_count: 0,
+  },
 };
 
 let loadPromise: Promise<void> | null = null;

@@ -205,43 +205,14 @@ impl CcMirrorProvider {
     }
 
     fn collect_jsonl_files(&self) -> Vec<(PathBuf, Variant)> {
-        let mut all_files = Vec::new();
-        for variant in &self.variants {
-            if !variant.projects_dir.exists() {
-                continue;
-            }
-            let project_dirs = match fs::read_dir(&variant.projects_dir) {
-                Ok(dirs) => dirs,
-                Err(_) => continue,
-            };
-            for entry in project_dirs.flatten() {
-                let project_dir = entry.path();
-                if !project_dir.is_dir() {
-                    continue;
-                }
-                let files = match fs::read_dir(&project_dir) {
-                    Ok(files) => files,
-                    Err(_) => continue,
-                };
-                for file_entry in files.flatten() {
-                    let file_path = file_entry.path();
-                    let is_dir = file_path.is_dir();
-                    if file_path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-                        all_files.push((file_path, variant.clone()));
-                    } else if is_dir {
-                        let subagents_dir = file_path.join("subagents");
-                        if subagents_dir.is_dir() {
-                            for sub_path in
-                                crate::provider::util::collect_subagent_jsonl_files(&subagents_dir)
-                            {
-                                all_files.push((sub_path, variant.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        all_files
+        self.variants
+            .iter()
+            .flat_map(|variant| {
+                super::claude::project_transcripts(&variant.projects_dir)
+                    .into_iter()
+                    .map(|file| (file, variant.clone()))
+            })
+            .collect()
     }
 
     fn variant_by_path(&self, source_path: &str) -> Option<&Variant> {

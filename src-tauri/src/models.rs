@@ -22,6 +22,7 @@ pub enum Provider {
     Copilot,
     #[serde(rename = "commandcode")]
     CommandCode,
+    Qoder,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

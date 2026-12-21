@@ -95,6 +95,11 @@ fn build_commandcode_runtime() -> Option<Box<dyn SessionProvider>> {
     })
 }
 
+fn build_qoder_runtime() -> Option<Box<dyn SessionProvider>> {
+    use crate::providers::qoder::QoderProvider;
+    homes::runtime(QoderProvider::new(), |home| [QoderProvider::for_home(home)])
+}
+
 fn provider_entry(provider: &Provider) -> &'static ProviderCatalogEntry {
     // Exhaustive match: a new Provider variant fails to compile until added.
     // Indices must stay in lock-step with PROVIDER_CATALOG; enforced by
@@ -113,10 +118,11 @@ fn provider_entry(provider: &Provider) -> &'static ProviderCatalogEntry {
         Provider::Mcode => &PROVIDER_CATALOG[10],
         Provider::Copilot => &PROVIDER_CATALOG[11],
         Provider::CommandCode => &PROVIDER_CATALOG[12],
+        Provider::Qoder => &PROVIDER_CATALOG[13],
     }
 }
 
-static PROVIDER_KINDS: [Provider; 13] = [
+static PROVIDER_KINDS: [Provider; 14] = [
     Provider::Claude,
     Provider::Codex,
     Provider::Antigravity,
@@ -130,9 +136,10 @@ static PROVIDER_KINDS: [Provider; 13] = [
     Provider::Mcode,
     Provider::Copilot,
     Provider::CommandCode,
+    Provider::Qoder,
 ];
 
-static PROVIDER_CATALOG: [ProviderCatalogEntry; 13] = [
+static PROVIDER_CATALOG: [ProviderCatalogEntry; 14] = [
     ProviderCatalogEntry {
         kind: Provider::Claude,
         key: "claude",
@@ -223,6 +230,13 @@ static PROVIDER_CATALOG: [ProviderCatalogEntry; 13] = [
         label: "Command Code",
         descriptor: &crate::providers::commandcode::Descriptor,
         build_runtime: build_commandcode_runtime,
+    },
+    ProviderCatalogEntry {
+        kind: Provider::Qoder,
+        key: "qoder",
+        label: "Qoder",
+        descriptor: &crate::providers::qoder::Descriptor,
+        build_runtime: build_qoder_runtime,
     },
 ];
 

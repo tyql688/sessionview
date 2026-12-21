@@ -10,6 +10,7 @@ import {
   extractSubagentInfo,
   isAgentToolMessage,
   resolveSubagentSession,
+  resumesParentSession,
   parseToolJsonObject,
 } from "@/lib/subagent";
 import type { Message, ToolMetadata } from "@/lib/types";
@@ -27,6 +28,17 @@ function agentMessage(overrides: Partial<Message>): Message {
   return { ...baseMessage, tool_name: "Agent", ...overrides };
 }
 
+describe("resumesParentSession", () => {
+  it("targets only file-backed Claude and Qoder agents", () => {
+    const child = { id: "agent-abc", is_sidechain: true };
+    expect(resumesParentSession({ ...child, provider: "qoder" })).toBe(true);
+    expect(resumesParentSession({ ...child, provider: "claude" })).toBe(true);
+    expect(resumesParentSession({ ...child, provider: "codex" })).toBe(false);
+    expect(resumesParentSession({ ...child, provider: "qoder", is_sidechain: false })).toBe(false);
+    expect(resumesParentSession({ ...child, provider: "qoder", id: "parent" })).toBe(false);
+  });
+});
+
 describe("subagent file providers", () => {
   it("lists the providers that store subagents as separate files", () => {
     expect(SUBAGENT_FILE_PROVIDERS.has("claude")).toBe(true);
@@ -39,6 +51,7 @@ describe("subagent file providers", () => {
     expect(SUBAGENT_FILE_PROVIDERS.has("copilot")).toBe(true);
     expect(SUBAGENT_FILE_PROVIDERS.has("commandcode")).toBe(true);
     expect(SUBAGENT_FILE_PROVIDERS.has("dsh")).toBe(true);
+    expect(SUBAGENT_FILE_PROVIDERS.has("qoder")).toBe(true);
     // Poll-only providers without per-subagent files are excluded.
     expect(SUBAGENT_FILE_PROVIDERS.has("opencode")).toBe(false);
   });

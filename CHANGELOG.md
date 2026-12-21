@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Qoder (international) sessions now include tools, images, API errors, compactions and linked subagents. SessionView uses recorded usage when available and estimates zeroed counters from visible text. On macOS, Resume opens the matching local task in Qoder when the desktop app is installed. Subagents resume their parent session.
+
 ## [0.8.5] - 2026-10-20
 
 ### Fixed

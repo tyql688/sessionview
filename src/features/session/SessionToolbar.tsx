@@ -3,7 +3,7 @@ import { ChartColumn, Download, SquareTerminal, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { getResumeCommand } from "@/lib/tauri";
-import { resumesClaudeParent } from "@/lib/subagent";
+import { resumesParentSession } from "@/lib/subagent";
 import { toast, toastError } from "@/stores/toast";
 import type { SessionMeta, Message } from "@/lib/types";
 import { useI18n } from "@/i18n/index";
@@ -23,7 +23,7 @@ interface SessionToolbarProps {
 
 export function SessionToolbar(props: SessionToolbarProps) {
   const { t, locale } = useI18n();
-  const resumesParent = resumesClaudeParent(props.meta);
+  const resumesParent = resumesParentSession(props.meta);
   const copyLabel = resumesParent ? t("session.copyParentResumeCommand") : t("session.copyResumeCommand");
 
   const copyResumeCommand = async () => {
@@ -165,7 +165,7 @@ export function SessionToolbar(props: SessionToolbarProps) {
             <span className="info-sep">&middot;</span>
             <span
               className="session-info-tokens"
-              title={`${t("common.inputTokens")}: ${tokenUsage.input.toLocaleString()}, ${t("common.outputTokens")}: ${tokenUsage.output.toLocaleString()}${tokenUsage.cacheWrite > 0 ? `, ${t("common.cacheWriteTokens")}: ${tokenUsage.cacheWrite.toLocaleString()}` : ""}${tokenUsage.cacheRead > 0 ? `, ${t("common.cacheReadTokens")}: ${tokenUsage.cacheRead.toLocaleString()}` : ""}`}
+              title={`${t("common.inputTokens")}: ${tokenUsage.input.toLocaleString()}, ${t("common.outputTokens")}: ${tokenUsage.output.toLocaleString()}${tokenUsage.cacheWrite > 0 ? `, ${t("common.cacheWriteTokens")}: ${tokenUsage.cacheWrite.toLocaleString()}` : ""}${tokenUsage.cacheRead > 0 ? `, ${t("common.cacheReadTokens")}: ${tokenUsage.cacheRead.toLocaleString()}` : ""}${props.meta.provider === "qoder" ? `\n${t("session.qoderUsageHint")}` : ""}`}
             >
               {"\u2191"}
               {fmtTokens(tokenUsage.input)} {"\u2193"}

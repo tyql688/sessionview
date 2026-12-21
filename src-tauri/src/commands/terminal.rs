@@ -2,12 +2,15 @@ use anyhow::anyhow;
 
 use crate::db::Database;
 use crate::error::CommandResult;
+use crate::models::Provider;
 use crate::services::load_session_meta;
 use crate::services::terminal;
 
 use super::AppState;
 
 struct ResumeTarget {
+    #[cfg(target_os = "macos")]
+    qoder_url: Option<String>,
     command: String,
     cwd: Option<String>,
 }
@@ -36,21 +39,22 @@ fn resolve_resume_target(db: &Database, session_id: &str) -> anyhow::Result<Resu
     let mut safe_id = sanitize_session_id(session_id)?;
     let mut session = load_session_meta(db, session_id)?;
     let mut visited = std::collections::HashSet::new();
-    while session.provider == crate::models::Provider::Claude
+    let provider = session.provider.clone();
+    while matches!(provider, Provider::Claude | Provider::Qoder)
         && session.is_sidechain
         && session.id.starts_with("agent-")
     {
         if !visited.insert(session.id.clone()) {
-            anyhow::bail!("cycle in Claude subagent parents");
+            anyhow::bail!("cycle in subagent parents");
         }
         let parent = session
             .parent_id
             .as_deref()
-            .ok_or_else(|| anyhow!("Claude subagent has no indexed parent"))?;
+            .ok_or_else(|| anyhow!("subagent has no indexed parent"))?;
         safe_id = sanitize_session_id(parent)?;
         session = load_session_meta(db, &safe_id)?;
-        if session.provider != crate::models::Provider::Claude {
-            anyhow::bail!("Claude subagent parent belongs to a different provider");
+        if session.provider != provider {
+            anyhow::bail!("subagent parent belongs to a different provider");
         }
     }
     let variant_name = session
@@ -65,16 +69,35 @@ fn resolve_resume_target(db: &Database, session_id: &str) -> anyhow::Result<Resu
         .resume_command(&safe_id, variant_name.as_deref())
         .ok_or_else(|| anyhow!("{} session missing variant name", session.provider.key()))?;
 
+    #[cfg(target_os = "macos")]
+    let (command, qoder_url) = {
+        let mut command = command;
+        let url = if provider == Provider::Qoder {
+            crate::providers::qoder::resume_on_mac(
+                &safe_id,
+                std::path::Path::new(&session.source_path),
+                &mut command,
+            )
+        } else {
+            None
+        };
+        (command, url)
+    };
     let cwd = (!session.project_path.is_empty()).then_some(session.project_path);
 
-    Ok(ResumeTarget { command, cwd })
+    Ok(ResumeTarget {
+        #[cfg(target_os = "macos")]
+        qoder_url,
+        command,
+        cwd,
+    })
 }
 
 pub(crate) fn get_resume_command_for_db(db: &Database, session_id: &str) -> anyhow::Result<String> {
     Ok(resolve_resume_target(db, session_id)?.command)
 }
 
-/// Resume a session: looks up cwd from DB, builds command, launches terminal
+/// Route local Qoder sessions to the Mac app when available. Other sessions open in the configured terminal.
 pub async fn resume_session(
     session_id: String,
     terminal_app: String,
@@ -82,6 +105,11 @@ pub async fn resume_session(
 ) -> CommandResult<()> {
     super::blocking(move || -> CommandResult<()> {
         let target = resolve_resume_target(&state.db, &session_id)?;
+        #[cfg(target_os = "macos")]
+        if let Some(url) = target.qoder_url {
+            terminal::open_qoder(&url)?;
+            return Ok(());
+        }
         terminal::launch_terminal(&terminal_app, &target.command, target.cwd.as_deref())?;
         Ok(())
     })
@@ -314,15 +342,30 @@ mod tests {
     }
 
     #[test]
-    fn claude_agent_resume_targets_the_indexed_parent_and_its_project() {
+    fn agent_resume_targets_the_indexed_parent_and_its_project() {
+        for (provider, command) in [
+            (Provider::Claude, "claude --resume parent"),
+            (Provider::Qoder, "qoder --resume parent"),
+        ] {
+            let parent = synthetic_meta("parent", provider.clone(), "/tmp/root-project");
+            let mut child = synthetic_meta("agent-child", provider, "/tmp/child-project");
+            child.is_sidechain = true;
+            child.parent_id = Some(parent.id.clone());
+            let (_dir, db) = db_with_sessions([parent, child]);
+            let target = resolve_resume_target(&db, "agent-child").unwrap();
+            assert_eq!(target.command, command);
+            assert_eq!(target.cwd.as_deref(), Some("/tmp/root-project"));
+        }
+    }
+
+    #[test]
+    fn qoder_agent_cannot_resume_a_claude_parent() {
         let parent = synthetic_meta("parent", Provider::Claude, "/tmp/root-project");
-        let mut child = synthetic_meta("agent-child", Provider::Claude, "/tmp/child-project");
+        let mut child = synthetic_meta("agent-child", Provider::Qoder, "/tmp/child-project");
         child.is_sidechain = true;
         child.parent_id = Some(parent.id.clone());
         let (_dir, db) = db_with_sessions([parent, child]);
-        let target = resolve_resume_target(&db, "agent-child").unwrap();
-        assert_eq!(target.command, "claude --resume parent");
-        assert_eq!(target.cwd.as_deref(), Some("/tmp/root-project"));
+        assert!(resolve_resume_target(&db, "agent-child").is_err());
     }
 
     #[test]

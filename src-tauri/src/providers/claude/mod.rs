@@ -2,7 +2,7 @@ pub(crate) mod images;
 pub mod parser;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
@@ -54,56 +54,48 @@ impl ClaudeProvider {
     fn projects_dir(&self) -> PathBuf {
         self.home_dir.join(".claude").join("projects")
     }
+}
 
-    fn collect_jsonl_files(&self) -> Vec<PathBuf> {
-        let projects_dir = self.projects_dir();
-        if !projects_dir.exists() {
-            return Vec::new();
-        }
-        let mut all_files: Vec<PathBuf> = Vec::new();
-        let project_dirs = match fs::read_dir(&projects_dir) {
-            Ok(d) => d,
+/// Claude Code, CC-Mirror and Qoder keep roots one level below projects/.
+/// Only a session's subagents/ subtree can contain nested transcripts.
+pub(super) fn project_transcripts(projects: &Path) -> Vec<PathBuf> {
+    fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                log::warn!(
-                    "cannot read Claude projects dir '{}': {e}",
-                    projects_dir.display()
-                );
-                return Vec::new();
+                log::error!("cannot read project directory '{}': {e}", dir.display());
+                None
             }
         };
-        for entry in project_dirs {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let project_dir = entry.path();
-            if !project_dir.is_dir() {
-                continue;
-            }
-            let files = match fs::read_dir(&project_dir) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            for file_entry in files {
-                let file_entry = match file_entry {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                let file_path = file_entry.path();
-                if file_path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                    all_files.push(file_path);
-                } else if file_path.is_dir() {
-                    let subagents_dir = file_path.join("subagents");
-                    if subagents_dir.is_dir() {
-                        all_files.extend(crate::provider::util::collect_subagent_jsonl_files(
-                            &subagents_dir,
-                        ));
-                    }
+        entries
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match entry {
+                Ok(item) => Some(item.path()),
+                Err(e) => {
+                    log::error!("cannot read entry in '{}': {e}", dir.display());
+                    None
+                }
+            })
+    }
+
+    let mut files = Vec::new();
+    for project in entries(projects).filter(|dir| dir.is_dir()) {
+        for path in entries(&project) {
+            if path.extension().is_some_and(|ext| ext == "jsonl") && path.is_file() {
+                files.push(path);
+            } else if path.is_dir() {
+                let children = path.join("subagents");
+                if children.is_dir() {
+                    files.extend(crate::provider::util::collect_subagent_jsonl_files(
+                        &children,
+                    ));
                 }
             }
         }
-        all_files
     }
+    files
 }
 
 impl SessionProvider for ClaudeProvider {
@@ -116,7 +108,7 @@ impl SessionProvider for ClaudeProvider {
     }
 
     fn scan_all(&self) -> Result<Vec<ParsedSession>, ProviderError> {
-        let all_files = self.collect_jsonl_files();
+        let all_files = project_transcripts(&self.projects_dir());
 
         let sessions: Vec<ParsedSession> = all_files
             .par_iter()
@@ -130,7 +122,7 @@ impl SessionProvider for ClaudeProvider {
         &self,
         known: &HashMap<String, SourceState>,
     ) -> Result<ScanOutcome, ProviderError> {
-        let all_files = self.collect_jsonl_files();
+        let all_files = project_transcripts(&self.projects_dir());
         let (to_parse, unchanged_source_paths) = partition_files_by_freshness(all_files, known);
         let parsed: Vec<ParsedSession> = to_parse
             .par_iter()
