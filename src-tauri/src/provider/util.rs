@@ -170,6 +170,13 @@ pub fn is_system_content(trimmed: &str) -> bool {
 pub fn project_name_from_path(project_path: &str) -> String {
     if project_path.is_empty() || project_path == NO_PROJECT {
         NO_PROJECT.to_string()
+    } else if project_path.starts_with(r"\\") || project_path.as_bytes().get(1..3) == Some(br":\") {
+        // An extra home can contain Windows transcripts on a POSIX host.
+        let trimmed = project_path.trim_end_matches(['/', '\\']);
+        trimmed
+            .rsplit_once(['/', '\\'])
+            .map_or(project_path, |(_, name)| name)
+            .to_owned()
     } else {
         Path::new(project_path).file_name().map_or_else(
             || project_path.to_string(),
@@ -368,6 +375,18 @@ mod tests {
         assert_eq!(
             project_name_from_path("/home/user/my-project"),
             "my-project"
+        );
+    }
+
+    #[test]
+    fn windows_projects_in_an_extra_home_keep_only_the_folder_label() {
+        assert_eq!(
+            project_name_from_path(r"C:\Users\Example User\work\demo\"),
+            "demo"
+        );
+        assert_eq!(
+            project_name_from_path(r"\\host\share\projects\demo"),
+            "demo"
         );
     }
 

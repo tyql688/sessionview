@@ -243,6 +243,57 @@ fn known_sources(
 }
 
 #[test]
+fn desktop_title_tracks_only_its_session_and_home_without_editing_the_transcript() {
+    for layout in ["Library/Application Support", "AppData/Roaming"] {
+        check_desktop_task(layout);
+    }
+}
+
+fn check_desktop_task(layout: &str) {
+    let home = TempDir::new().unwrap();
+    let projects = home.path().join(".qoder/projects");
+    write_project_session(
+        &projects,
+        "-tmp-demo-project",
+        SESSION_ID,
+        &sample_root_lines(),
+    );
+    let provider = QoderProvider::for_home(home.path());
+    let original = provider.scan_all().unwrap();
+    let mut known = known_sources(&original);
+    let app = home.path().join(layout).join("com.qoder.app.stable");
+    fs::create_dir_all(&app).unwrap();
+    let db = rusqlite::Connection::open(app.join("main.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, title TEXT, deleted_at INTEGER);
+         INSERT INTO chat_sessions VALUES ('other', 'Other task', NULL);",
+    )
+    .unwrap();
+    assert!(provider.scan_incremental(&known).unwrap().parsed.is_empty());
+    for title in ["任务一", "任务二", "   "] {
+        db.execute(
+            "INSERT OR REPLACE INTO chat_sessions VALUES (?1, ?2, NULL)",
+            [SESSION_ID, title],
+        )
+        .unwrap();
+        let changed = provider.scan_incremental(&known).unwrap().parsed;
+        assert_eq!(changed.len(), 1);
+        let expected = if title.trim().is_empty() {
+            "Hello Qoder"
+        } else {
+            title
+        };
+        assert_eq!(changed[0].meta.title, expected);
+        assert_eq!(
+            changed[0].messages[0].content,
+            original[0].messages[0].content
+        );
+        known = known_sources(&changed);
+        assert!(provider.scan_incremental(&known).unwrap().parsed.is_empty());
+    }
+}
+
+#[test]
 fn scan_incremental_reparses_only_appended_transcripts() {
     let dir = TempDir::new().unwrap();
     let projects = dir.path().join("projects");

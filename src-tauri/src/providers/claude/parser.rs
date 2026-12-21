@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -392,24 +392,33 @@ pub(crate) fn subagent_title(path: &Path) -> Option<String> {
     meta_json
         .get("description")
         .or_else(|| meta_json.get("agentType"))
-        .and_then(|d| d.as_str())
-        .map(|s| s.to_string())
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
-pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
+pub fn parse_session_file(path: &Path) -> Option<ParsedSession> {
     parse_session_file_for(path, TranscriptFormat::Claude)
 }
 
 /// Parse one transcript in the given tool's Claude-format dialect.
 pub(crate) fn parse_session_file_for(
-    path: &PathBuf,
+    path: &Path,
     format: TranscriptFormat,
+) -> Option<ParsedSession> {
+    let title = subagents_ancestor(path).and_then(|_| subagent_title(path));
+    parse_session_with_title(path, format, title)
+}
+
+pub(crate) fn parse_session_with_title(
+    path: &Path,
+    format: TranscriptFormat,
+    source_title: Option<String>,
 ) -> Option<ParsedSession> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) => {
             log::warn!(
-                "failed to open Claude session '{}': {error}",
+                "failed to open {format:?} session '{}': {error}",
                 path.display()
             );
             return None;
@@ -419,7 +428,7 @@ pub(crate) fn parse_session_file_for(
         Ok(metadata) => metadata,
         Err(error) => {
             log::warn!(
-                "failed to read Claude session metadata '{}': {error}",
+                "failed to read {format:?} session metadata '{}': {error}",
                 path.display()
             );
             return None;
@@ -430,7 +439,6 @@ pub(crate) fn parse_session_file_for(
     let reader = BufReader::new(file);
     let mut accum = ScanAccum::new(format);
     let parent_id = parent_id_from_path(path);
-    let subagent_title = parent_id.as_ref().and_then(|_| subagent_title(path));
     let source_mtime = match format {
         TranscriptFormat::Claude => metadata
             .modified()
@@ -438,7 +446,7 @@ pub(crate) fn parse_session_file_for(
             .and_then(crate::provider::system_time_to_epoch_seconds)
             .unwrap_or(0),
         TranscriptFormat::Qoder => {
-            crate::providers::qoder::source_stamp(&metadata, subagent_title.as_deref())
+            crate::providers::qoder::source_stamp(&metadata, source_title.as_deref())
         }
     };
     match scan_jsonl_lines(reader, path, &mut accum) {
@@ -449,8 +457,6 @@ pub(crate) fn parse_session_file_for(
     flush_pending(&mut accum.state);
     flush_pending_tool_results(&mut accum.state);
 
-    // Hoist accumulator fields out so the rest of the function reads
-    // exactly like the pre-refactor code did.
     let state = accum.state;
     let summary_text = accum.summary_text;
     let custom_title = accum.custom_title;
@@ -471,15 +477,8 @@ pub(crate) fn parse_session_file_for(
 
     let session_id = path.file_stem()?.to_string_lossy().to_string();
 
-    // Subagents inherit project_path from parent session's cwd (first entry in parent JSONL).
-    // Their own cwd may differ (e.g. subagent ran in src-tauri/ subfolder).
-    // We derive the parent's project path from the file system path instead.
+    // A child may run in a subdirectory. Group it under its parent's project.
     let project_path = if let Some(parent_id) = parent_id.as_ref() {
-        // Path: .../{project_dir}/{parent_id}/subagents/.../agent-xxx.jsonl
-        // Parent JSONL: .../{project_dir}/{parent_id}.jsonl
-        // We need the project_dir's cwd, which we can't get here.
-        // But the parent session's project_path is stored by its own cwd.
-        // Best effort: walk up to the project directory and read the parent session's cwd.
         subagents_ancestor(path)
             .and_then(|p| p.parent()) // {parent_id}/
             .and_then(|p| p.parent()) // {project_dir}/
@@ -491,7 +490,7 @@ pub(crate) fn parse_session_file_for(
                     Ok(file) => file,
                     Err(error) => {
                         log::warn!(
-                            "failed to open Claude parent transcript '{}': {error}",
+                            "failed to open {format:?} parent transcript '{}': {error}",
                             parent_jsonl.display()
                         );
                         return None;
@@ -504,7 +503,7 @@ pub(crate) fn parse_session_file_for(
                         Ok(line) => line,
                         Err(error) => {
                             log::warn!(
-                                "failed to read Claude parent transcript line from '{}': {error}",
+                                "failed to read {format:?} parent transcript line from '{}': {error}",
                                 parent_jsonl.display()
                             );
                             continue;
@@ -520,7 +519,7 @@ pub(crate) fn parse_session_file_for(
                         }
                         Err(error) => {
                             log::warn!(
-                                "failed to parse Claude parent transcript line in '{}': {error}",
+                                "failed to parse {format:?} parent transcript line in '{}': {error}",
                                 parent_jsonl.display()
                             );
                         }
@@ -541,18 +540,21 @@ pub(crate) fn parse_session_file_for(
 
     let content_text = state.content_parts.join("\n");
 
-    let title = custom_title
-        .or(ai_title)
-        .or(subagent_title)
-        .or(agent_name)
-        .unwrap_or_else(|| {
-            session_title(
-                state
-                    .first_user_message
-                    .as_deref()
-                    .or(summary_text.as_deref()),
-            )
-        });
+    let transcript_title = custom_title.or(ai_title);
+    let title = if format == TranscriptFormat::Qoder && parent_id.is_none() {
+        source_title.or(transcript_title)
+    } else {
+        transcript_title.or(source_title)
+    }
+    .or(agent_name)
+    .unwrap_or_else(|| {
+        session_title(
+            state
+                .first_user_message
+                .as_deref()
+                .or(summary_text.as_deref()),
+        )
+    });
 
     let meta = crate::models::SessionMeta {
         id: session_id,
@@ -648,7 +650,7 @@ pub(crate) fn parse_session_tail_for(
         // sessions where the tail window covered only metadata lines
         // (summary / custom-title), so the full parse is cheap anyway.
         log::debug!(
-            "Claude tail parse produced no messages for '{}'; falling back to full parse",
+            "{format:?} tail parse produced no messages for '{}'; falling back to full parse",
             path.display()
         );
         return None;

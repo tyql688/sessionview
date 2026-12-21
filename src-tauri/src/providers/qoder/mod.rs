@@ -1,7 +1,7 @@
 //! Qoder stores project transcripts in `projects/<slug>/<session>.jsonl` and
-//! children in `<session>/subagents/agent-*.jsonl`. A child's `.meta.json`
-//! title participates in incremental indexing. Memory, task and state files
-//! do not contain transcripts.
+//! children in `<session>/subagents/agent-*.jsonl`. Desktop titles come
+//! from `chat_sessions` in the same home's Qoder database. A child's title
+//! comes from its own `.meta.json`. Both participate in incremental indexing.
 //!
 //! The Claude-format reader handles content blocks and tool pairing. Qoder
 //! adds inline images, runtime configuration, API errors and compaction usage.
@@ -21,6 +21,7 @@ use crate::provider::{
 };
 use crate::providers::claude::parser::{self, TranscriptFormat};
 
+mod desktop;
 pub(crate) mod usage;
 
 pub(crate) struct Descriptor;
@@ -41,7 +42,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "qoder"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("5")
+        Some("6")
     }
 }
 
@@ -102,8 +103,7 @@ fn mac_target(
     (installed && config == primary).then(|| format!("qoder://chat/open?sessionId={id}"))
 }
 
-/// Include the normalized sidecar title so same-size edits and sidecar removal
-/// invalidate an otherwise unchanged transcript, even within one second.
+/// A title can change independently of the transcript's size and timestamp.
 pub(crate) fn source_stamp(metadata: &fs::Metadata, title: Option<&str>) -> i64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let Ok(modified) = metadata.modified() else {
@@ -114,16 +114,14 @@ pub(crate) fn source_stamp(metadata: &fs::Metadata, title: Option<&str>) -> i64 
     (hash.finish() & i64::MAX as u64) as i64
 }
 
-fn is_current(path: &Path, known: &SourceState) -> bool {
+fn is_current(path: &Path, known: &SourceState, title: Option<&str>) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
     };
     if metadata.len() != known.size || known.mtime == 0 {
         return false;
     }
-    let title =
-        crate::provider::util::subagents_ancestor(path).and_then(|_| parser::subagent_title(path));
-    known.mtime == source_stamp(&metadata, title.as_deref())
+    known.mtime == source_stamp(&metadata, title)
 }
 
 pub struct QoderProvider {
@@ -166,20 +164,37 @@ impl SessionProvider for QoderProvider {
     ) -> Result<ScanOutcome, ProviderError> {
         let mut to_parse = Vec::new();
         let mut unchanged_source_paths = Vec::new();
+        let titles = desktop::titles(&self.projects_dir).unwrap_or_else(|error| {
+            log::warn!(
+                "Cannot read Qoder desktop titles for '{}': {error}",
+                self.projects_dir.display()
+            );
+            HashMap::new()
+        });
         for file in super::claude::project_transcripts(&self.projects_dir) {
             let path = file.to_string_lossy();
+            let title = if crate::provider::util::subagents_ancestor(&file).is_some() {
+                parser::subagent_title(&file)
+            } else {
+                file.file_stem()
+                    .and_then(|id| id.to_str())
+                    .and_then(|id| titles.get(id))
+                    .cloned()
+            };
             if known
                 .get(path.as_ref())
-                .is_some_and(|state| is_current(&file, state))
+                .is_some_and(|state| is_current(&file, state, title.as_deref()))
             {
                 unchanged_source_paths.push(path.into_owned());
             } else {
-                to_parse.push(file);
+                to_parse.push((file, title));
             }
         }
         let parsed: Vec<ParsedSession> = to_parse
-            .par_iter()
-            .filter_map(|path| parser::parse_session_file_for(path, TranscriptFormat::Qoder))
+            .into_par_iter()
+            .filter_map(|(path, title)| {
+                parser::parse_session_with_title(&path, TranscriptFormat::Qoder, title)
+            })
             .collect();
         Ok(ScanOutcome {
             parsed,

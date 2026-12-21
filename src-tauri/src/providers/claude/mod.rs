@@ -112,7 +112,7 @@ impl SessionProvider for ClaudeProvider {
 
         let sessions: Vec<ParsedSession> = all_files
             .par_iter()
-            .filter_map(parser::parse_session_file)
+            .filter_map(|path| parser::parse_session_file(path))
             .collect();
 
         Ok(sessions)
@@ -126,7 +126,7 @@ impl SessionProvider for ClaudeProvider {
         let (to_parse, unchanged_source_paths) = partition_files_by_freshness(all_files, known);
         let parsed: Vec<ParsedSession> = to_parse
             .par_iter()
-            .filter_map(parser::parse_session_file)
+            .filter_map(|path| parser::parse_session_file(path))
             .collect();
         Ok(ScanOutcome {
             parsed,
