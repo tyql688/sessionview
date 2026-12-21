@@ -22,6 +22,7 @@ use crate::provider::{
 use crate::providers::claude::parser::{self, TranscriptFormat};
 
 mod desktop;
+pub(crate) mod images;
 pub(crate) mod usage;
 
 pub(crate) struct Descriptor;
@@ -42,7 +43,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "qoder"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("6")
+        Some("7")
     }
 }
 

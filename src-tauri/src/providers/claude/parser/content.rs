@@ -224,6 +224,10 @@ fn inline_image_marker(item: &Value, images: &mut EmbeddedImages) -> String {
                     || url.starts_with("data:image/"))
                 && !url.contains([']', '\n', '\r'])
             {
+                if url.starts_with("https://statics.qoder.com/") {
+                    log::warn!("Qoder image has no usable local source");
+                    return "[Image]".to_owned();
+                }
                 return images.image_marker(url);
             }
         }

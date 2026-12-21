@@ -165,7 +165,7 @@ enum ScanOutcome {
 /// can reuse the same dispatch logic.
 fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -> ScanOutcome {
     let stats =
-        crate::provider::util::for_each_jsonl_record(reader, path, |line_no, entry: Value| {
+        crate::provider::util::for_each_jsonl_record(reader, path, |line_no, mut entry: Value| {
             // Cooperative cancellation: bail out fast when the user navigated
             // away mid-load. Checked every 1024 lines so the polling cost is
             // negligible for normal-size sessions.
@@ -228,6 +228,9 @@ fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -
             accum.state.response_chains.link(&entry, &line_type);
             match line_type.as_str() {
                 "user" => {
+                    if let Some(images) = accum.state.inline_images() {
+                        crate::providers::qoder::images::localize(&mut entry, path, images);
+                    }
                     handle_user_message(&entry, &mut accum.state, timestamp);
                 }
                 "assistant"

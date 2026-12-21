@@ -211,7 +211,16 @@ fn is_renderable_message(message: &Message) -> bool {
 const OUTLINE_PREVIEW_CHARS: usize = 240;
 const OUTLINE_PREVIEW_SCAN_CHARS: usize = OUTLINE_PREVIEW_CHARS * 4;
 
-fn outline_preview(content: &str) -> String {
+fn outline_preview(mut content: &str) -> String {
+    // An attachment-only turn still needs a target in the minimap.
+    while let Some(source) = content.strip_prefix("[Image: source: sessionview-image:")
+        && let Some((_, rest)) = source.split_once(']')
+    {
+        content = rest.trim_start();
+        if content.is_empty() {
+            return "[Image]".to_owned();
+        }
+    }
     content
         .chars()
         .take(OUTLINE_PREVIEW_SCAN_CHARS)

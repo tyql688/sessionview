@@ -16,10 +16,74 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use sessionview_lib::models::{MessageRole, Provider};
 use sessionview_lib::provider::SessionProvider;
 use sessionview_lib::providers::qoder::QoderProvider;
+use sha2::{Digest, Sha256};
+
+#[test]
+#[ignore = "requires a Qoder Desktop image Read"]
+fn desktop_image_reads_match_the_payload_and_keep_signed_urls_private() {
+    let provider = QoderProvider::new().expect("Qoder home");
+    let mut reads = 0;
+    for session in provider.scan_all().expect("scan_all") {
+        let file = std::fs::File::open(&session.meta.source_path).expect("open transcript");
+        for line in BufReader::new(file).lines() {
+            let Ok(row) = serde_json::from_str::<Value>(&line.expect("read record")) else {
+                continue;
+            };
+            if row["toolUseResult"]["type"] != "image" {
+                continue;
+            }
+            let Some(encoded) = row["toolUseResult"]["file"]["base64"].as_str() else {
+                continue;
+            };
+            let Some(id) = row["message"]["content"][0]["tool_use_id"].as_str() else {
+                continue;
+            };
+            let message = session
+                .messages
+                .iter()
+                .find(|m| {
+                    m.role == MessageRole::Tool
+                        && m.tool_metadata
+                            .as_ref()
+                            .and_then(|meta| meta.ids.get("tool_use_id"))
+                            .is_some_and(|actual| actual == id)
+                })
+                .expect("image result must be paired to the originating tool call");
+            let bytes = STANDARD.decode(encoded).expect("image bytes");
+            let hash = base16ct::lower::encode_string(&Sha256::digest(bytes));
+            let marker = format!("[Image: source: sessionview-image:{hash}.");
+            assert!(
+                message.content.contains(&marker),
+                "image read must render its local bytes"
+            );
+            assert!(
+                message
+                    .tool_metadata
+                    .as_ref()
+                    .and_then(|meta| meta.structured.as_ref())
+                    .and_then(|v| v.pointer("/file/base64"))
+                    .is_none(),
+                "tool metadata duplicates the binary payload"
+            );
+            reads += 1;
+        }
+        for message in &session.messages {
+            assert!(
+                !message
+                    .content
+                    .contains("[Image: source: https://statics.qoder.com/"),
+                "a signed attachment URL escaped into the rendered transcript"
+            );
+        }
+    }
+    assert!(reads > 0, "this check requires a Qoder desktop image Read");
+    eprintln!("Qoder desktop image payloads checked: {reads}");
+}
 
 #[test]
 #[ignore = "requires a Qoder desktop session with measured compaction usage"]

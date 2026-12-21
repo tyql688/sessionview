@@ -24,6 +24,10 @@ impl EmbeddedImages {
             .decode(encoded)
             .inspect_err(|e| log::warn!("invalid embedded image encoding: {e}"))
             .ok()?;
+        self.source_bytes(bytes)
+    }
+
+    pub(crate) fn source_bytes(&mut self, bytes: Vec<u8>) -> Option<String> {
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
             log::warn!("skipping embedded image larger than {MAX_IMAGE_BYTES} bytes");
             return None;
