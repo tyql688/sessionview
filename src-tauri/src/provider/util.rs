@@ -187,39 +187,72 @@ pub fn project_name_from_path(project_path: &str) -> String {
 
 /// Redact embedded home paths while preserving surrounding code and escaping.
 pub(crate) fn redact_home_paths(value: &mut String) {
-    for prefix in ["/Users/", "/home/", r"\\Users\\", r"\Users\"] {
-        let mut pos = 0;
-        while let Some(offset) = value[pos..].find(prefix) {
-            let start = pos + offset;
-            let rest = start + prefix.len();
-            let has_drive = !prefix.starts_with("/home/")
-                && start >= 2
-                && value.as_bytes()[start - 1] == b':'
-                && value.as_bytes()[start - 2].is_ascii_alphabetic()
-                && (start == 2 || !value.as_bytes()[start - 3].is_ascii_alphanumeric());
-            // A Windows profile name can contain spaces. Stop at the
-            // separator or enclosing quote, including in serialized tool JSON.
-            let windows = has_drive
-                || prefix.starts_with('\\')
-                || value[..start]
-                    .rsplit_once("/mnt/")
-                    .is_some_and(|(_, drive)| {
-                        drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic()
-                    });
-            let end = value[rest..]
-                .find(|c: char| {
-                    matches!(c, '/' | '\\' | '"' | '\'' | '`' | '<' | '>')
-                        || (c.is_whitespace() && !(windows && c == ' '))
-                })
-                .map_or(value.len(), |len| rest + len);
-            if end == rest {
-                pos = rest;
-                continue;
-            }
-            let from = if has_drive { start - 2 } else { start };
-            value.replace_range(from..end, "~");
-            pos = from + 1;
+    let mut pos = 0;
+    let mut copied = 0;
+    let mut output = String::new();
+    while let Some(offset) = value[pos..].find(['/', '\\']) {
+        let start = pos + offset;
+        pos = start + 1;
+        let Some(prefix) = ["/Users/", "/home/", r"\\Users\\", r"\Users\"]
+            .into_iter()
+            .find(|prefix| {
+                value[start..]
+                    .get(..prefix.len())
+                    .is_some_and(|text| text.eq_ignore_ascii_case(prefix))
+            })
+        else {
+            continue;
+        };
+        let before = &value.as_bytes()[..start];
+        let drive = start >= 2
+            && before[start - 1] == b':'
+            && before[start - 2].is_ascii_alphabetic()
+            && (start == 2 || !before[start - 3].is_ascii_alphanumeric());
+        let wsl = start >= 6
+            && before[..start - 1].ends_with(b"/mnt/")
+            && before[start - 1].is_ascii_alphabetic();
+        let windows = prefix != "/home/" && (drive || wsl || prefix.starts_with('\\'));
+        if !windows && !value[start..].starts_with(prefix) {
+            continue;
         }
+        let mut from = start;
+        if drive && prefix != "/home/" {
+            from -= 2;
+            for verbatim in [r"\\?\", r"\\\\?\\"] {
+                if value[..from].ends_with(verbatim) {
+                    from -= verbatim.len();
+                    break;
+                }
+            }
+        }
+        let rest = start + prefix.len();
+        // Spaces belong to a Windows profile when bounded by a path
+        // separator or quotes. Preserve prose following a bare home.
+        let mut end = value[rest..]
+            .find(|c: char| {
+                matches!(c, '/' | '\\' | '"' | '\'' | '`' | '<' | '>' | ':')
+                    || (c.is_whitespace() && !(windows && c == ' '))
+            })
+            .map_or(value.len(), |len| rest + len);
+        if windows
+            && !value[end..].starts_with(['/', '\\'])
+            && !value[..from].ends_with(['"', '\'', '`'])
+            && !(from == 0 && end == value.len())
+            && let Some(space) = value[rest..end].find(' ')
+        {
+            end = rest + space;
+        }
+        pos = rest;
+        if end > rest && from >= copied {
+            output.push_str(&value[copied..from]);
+            output.push('~');
+            copied = end;
+            pos = end;
+        }
+    }
+    if copied > 0 {
+        output.push_str(&value[copied..]);
+        *value = output;
     }
 }
 
@@ -416,6 +449,17 @@ mod tests {
         let mut text = "HOME=/mnt/c/Users/<you> path:/Users/example/src \"/home/dev\"".to_owned();
         redact_home_paths(&mut text);
         assert_eq!(text, "HOME=/mnt/c/Users/<you> path:~/src \"~\"");
+    }
+
+    #[test]
+    fn redact_profile_paths_preserves_prose_and_handles_windows_casing() {
+        let mut text = r#"Open c:\users\Example\file and D:/USERS/用户/name. See C:\Users\Example for details."#.to_owned();
+        redact_home_paths(&mut text);
+        assert_eq!(text, r#"Open ~\file and ~/name. See ~ for details."#);
+        let mut text =
+            r#"\\?\C:\Users\Sample User\src {"path":"D:\\users\\示例 用户\\work"}"#.to_owned();
+        redact_home_paths(&mut text);
+        assert_eq!(text, r#"~\src {"path":"~\\work"}"#);
     }
 
     #[test]
