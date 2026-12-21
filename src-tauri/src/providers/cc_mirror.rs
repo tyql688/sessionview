@@ -41,6 +41,10 @@ impl crate::provider::ProviderDescriptor for Descriptor {
     fn cli_command(&self) -> &'static str {
         ""
     }
+
+    fn parser_revision(&self) -> Option<&'static str> {
+        Provider::Claude.descriptor().parser_revision()
+    }
 }
 
 #[derive(Debug, Deserialize)]

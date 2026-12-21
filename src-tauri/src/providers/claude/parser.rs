@@ -14,25 +14,25 @@ use crate::provider::util::{
     parse_rfc3339_timestamp, project_name_from_path, session_title, subagents_ancestor,
 };
 
+mod assistant;
 mod content;
 mod handlers;
+mod requestless;
 mod text_clean;
 
-use content::dedup_hash_from_entry;
 use handlers::{
-    flush_pending, flush_pending_tool_results, handle_assistant_message, handle_mode,
-    handle_pr_link, handle_summary, handle_system_message, handle_user_message,
-    preserves_pending_user_message,
+    flush_pending, flush_pending_tool_results, handle_mode, handle_pr_link, handle_summary,
+    handle_system_message, handle_user_message, preserves_pending_user_message,
 };
-
-// Re-export the one public content helper so existing
-// `parser::resolve_persisted_outputs` callers keep compiling.
-pub use content::resolve_persisted_outputs;
 
 /// Shared mutable state threaded through the per-message-type handlers.
 struct ParseState {
     embedded_images: crate::provider::EmbeddedImages,
     messages: Vec<Message>,
+    response_chains: requestless::ResponseChains,
+    assistant_blocks: HashMap<String, Option<usize>>,
+    advisor_rows: HashMap<String, usize>,
+    seen_user_inputs: HashSet<String>,
     content_parts: Vec<String>,
     first_user_message: Option<String>,
     pending_user_message: Option<(String, Option<String>)>,
@@ -84,7 +84,7 @@ struct ScanAccum {
     /// doesn't generate a noisy `[mode] normal` leader on every session
     /// (Claude Code emits `mode: normal` on essentially every turn).
     last_mode: Option<String>,
-    processed_hashes: HashSet<String>,
+    last_permission_mode: Option<String>,
 }
 
 impl ScanAccum {
@@ -93,6 +93,10 @@ impl ScanAccum {
             state: ParseState {
                 embedded_images: Default::default(),
                 messages: Vec::new(),
+                response_chains: requestless::ResponseChains::default(),
+                assistant_blocks: HashMap::new(),
+                advisor_rows: HashMap::new(),
+                seen_user_inputs: HashSet::new(),
                 content_parts: Vec::new(),
                 first_user_message: None,
                 pending_user_message: None,
@@ -113,7 +117,7 @@ impl ScanAccum {
             cc_version: None,
             git_branch: None,
             last_mode: Some("normal".to_string()),
-            processed_hashes: HashSet::new(),
+            last_permission_mode: None,
         }
     }
 }
@@ -142,12 +146,6 @@ fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -
                     path.display()
                 );
                 return ControlFlow::Break(());
-            }
-
-            if let Some(dedup_hash) = dedup_hash_from_entry(&entry)
-                && !accum.processed_hashes.insert(dedup_hash)
-            {
-                return ControlFlow::Continue(());
             }
 
             let line_type = match entry.get("type").and_then(|t| t.as_str()) {
@@ -198,6 +196,7 @@ fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -
                 .and_then(|t| t.as_str())
                 .map(std::string::ToString::to_string);
 
+            accum.state.response_chains.link(&entry, &line_type);
             match line_type.as_str() {
                 "user" => {
                     handle_user_message(&entry, &mut accum.state, timestamp);
@@ -212,7 +211,7 @@ fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -
                     {
                         accum.model = Some(m.to_string());
                     }
-                    handle_assistant_message(&entry, &mut accum.state, timestamp);
+                    assistant::handle_assistant_message(&entry, &mut accum.state, timestamp);
                 }
                 "summary" => {
                     handle_summary(&entry, &mut accum.summary_text, &mut accum.state);
@@ -259,7 +258,8 @@ fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -
                     flush_pending(&mut accum.state);
                     handle_pr_link(&entry, &mut accum.state, timestamp);
                 }
-                "mode" => {
+                "attachment" => handlers::handle_attachment(&entry, &mut accum.state, timestamp),
+                "permission-mode" | "mode" => {
                     handle_mode(&entry, accum, timestamp);
                 }
                 _ => {

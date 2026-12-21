@@ -54,6 +54,10 @@ pub(crate) fn merge_image_placeholders_with_sources(
     meta_text: &str,
 ) -> String {
     let sources = extract_image_source_segments(meta_text);
+    fill_image_placeholders(placeholder_text, &sources)
+}
+
+pub(super) fn fill_image_placeholders(placeholder_text: &str, sources: &[String]) -> String {
     if sources.is_empty() {
         return placeholder_text.to_string();
     }
@@ -72,8 +76,15 @@ pub(crate) fn merge_image_placeholders_with_sources(
         };
 
         let candidate = &image_slice[..=end_offset];
-        if source_index < sources.len() && is_image_placeholder(candidate) {
-            merged.push_str(&sources[source_index]);
+        if let Some(source) = sources.get(source_index) {
+            let missing_path = crate::services::image_markers::extract_path_from_segment(candidate)
+                .map(std::path::Path::new)
+                .is_some_and(|path| path.is_absolute() && !path.is_file());
+            if !is_image_placeholder(source) && (is_image_placeholder(candidate) || missing_path) {
+                merged.push_str(source);
+            } else {
+                merged.push_str(candidate);
+            }
             source_index += 1;
         } else {
             merged.push_str(candidate);

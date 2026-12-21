@@ -1,5 +1,5 @@
 use super::{parse_session_file, parse_session_tail};
-use crate::models::ToolResultMode;
+use crate::models::{MessageRole, ToolResultMode};
 use serde_json::Value;
 use std::fs;
 use tempfile::TempDir;
@@ -120,6 +120,7 @@ fn parse_session_file_keeps_split_cache_only_usage() {
     let usage = parsed.messages[0].token_usage.as_ref().expect("usage");
 
     assert_eq!(usage.cache_creation_input_tokens, 4401);
+    assert_eq!(usage.cache_creation_1h_input_tokens, 4000);
 }
 
 #[test]
@@ -707,4 +708,170 @@ fn parse_session_tail_falls_back_to_full_file_when_smaller_than_window() {
         5,
         "tail must return all messages when the file is smaller than the requested window"
     );
+}
+
+#[test]
+fn requestless_usage_follows_tool_results_but_starts_again_after_a_prompt() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("session.jsonl");
+    let frame = |uuid: &str, parent: &str, output: u32, content: serde_json::Value| {
+        serde_json::json!({
+            "type":"assistant","uuid":uuid,"parentUuid":parent,"sessionId":"thread-one","timestamp":"2026-11-02T10:00:01Z",
+            "message":{"id":"reused-model-id","model":"model-one","usage":{"input_tokens":10,"output_tokens":output},"content":[content]}
+        })
+    };
+    let rows = [
+        frame(
+            "block-a",
+            "prompt-a",
+            2,
+            serde_json::json!({"type":"tool_use","id":"tool-one","name":"Read","input":{}}),
+        ),
+        serde_json::json!({"type":"user","uuid":"result-a","parentUuid":"block-a","sessionId":"thread-one","message":{"content":[{"type":"tool_result","tool_use_id":"tool-one","content":"done"}]}}),
+        frame(
+            "block-b",
+            "result-a",
+            8,
+            serde_json::json!({"type":"text","text":"first answer"}),
+        ),
+        serde_json::json!({"type":"user","uuid":"prompt-b","parentUuid":"block-b","sessionId":"thread-one","message":{"content":"again"}}),
+        frame(
+            "block-c",
+            "prompt-b",
+            4,
+            serde_json::json!({"type":"text","text":"second answer"}),
+        ),
+    ];
+    fs::write(&file, rows.map(|r| r.to_string()).join("\n")).unwrap();
+    let parsed = parse_session_file(&file).unwrap();
+    let total = crate::models::token_totals_from_messages(&parsed.messages);
+    assert_eq!((total.input_tokens, total.output_tokens), (20, 12));
+    assert_eq!(
+        parsed
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Tool)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn repeated_claude_block_updates_main_and_advisor_usage_once() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("session.jsonl");
+    let mut row = serde_json::json!({"type":"assistant","uuid":"block-a","requestId":"request-one","timestamp":"2026-11-01T10:00:00Z",
+        "message":{"id":"message-one","model":"main","content":[{"type":"text","text":"answer"}],
+            "usage":{"input_tokens":3,"output_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":3},"iterations":[
+                {"type":"message","cache_creation":{"ephemeral_1h_input_tokens":3}},
+                {"type":"advisor_message","model":"advisor","input_tokens":10,"output_tokens":4},
+                {"type":"message","cache_creation":{"ephemeral_5m_input_tokens":8}}]}}});
+    let first = row.to_string();
+    row["message"]["usage"]["output_tokens"] = serde_json::json!(9);
+    row["message"]["usage"]["iterations"][1]["output_tokens"] = serde_json::json!(6);
+    fs::write(&file, format!("{first}\n{row}\n")).unwrap();
+    let parsed = parse_session_file(&file).unwrap();
+    assert_eq!(parsed.messages.len(), 2);
+    let total = crate::models::token_totals_from_messages(&parsed.messages);
+    assert_eq!(
+        (
+            total.input_tokens,
+            total.output_tokens,
+            total.cache_write_tokens
+        ),
+        (13, 15, 11)
+    );
+    assert_eq!(parsed.messages[1].model.as_deref(), Some("advisor"));
+}
+
+#[test]
+fn queued_human_inputs_permissions_and_background_tasks_keep_their_roles() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("session.jsonl");
+    let queued = serde_json::json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"humanTurn":true,"source_uuid":"user-a","prompt":[{"type":"text","text":"queued question"}]}});
+    let regular =
+        serde_json::json!({"type":"user","uuid":"user-a","message":{"content":"queued question"}});
+    let mode = serde_json::json!({"type":"mode","mode":"normal"});
+    let permission =
+        serde_json::json!({"type":"permission-mode","permissionMode":"bypassPermissions"});
+    let task = serde_json::json!({"type":"attachment","attachment":{"type":"task_status","status":"running","description":"fixture task"}});
+    let done = serde_json::json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"finished"}});
+    for inputs in [[queued.clone(), regular.clone()], [regular, queued]] {
+        let rows = [
+            inputs[0].clone(),
+            mode.clone(),
+            permission.clone(),
+            inputs[1].clone(),
+            mode.clone(),
+            permission.clone(),
+            task.clone(),
+            done.clone(),
+        ];
+        fs::write(&file, rows.map(|r| r.to_string()).join("\n")).unwrap();
+        let parsed = parse_session_file(&file).unwrap();
+        assert_eq!(
+            parsed
+                .messages
+                .iter()
+                .filter(|m| m.role == MessageRole::User)
+                .count(),
+            1
+        );
+        assert_eq!(
+            parsed
+                .messages
+                .iter()
+                .filter(|m| m.content == "[mode] bypassPermissions")
+                .count(),
+            1
+        );
+        assert_eq!(
+            parsed
+                .messages
+                .iter()
+                .filter(|m| m.content.starts_with("[task_status]"))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn peer_queue_mail_and_human_queue_images_keep_their_typed_sources() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("session.jsonl");
+    let gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    let xml = "<teammate-message teammate_id=\"worker\">update</teammate-message>";
+    let rows = [
+        serde_json::json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"prompt":xml}}),
+        serde_json::json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":[{"type":"text","text":"see [Image #1]"},{"type":"image","source":{"type":"base64","media_type":"image/gif","data":gif}}]}}),
+        serde_json::json!({"type":"user","message":{"content":xml}}),
+    ];
+    fs::write(&file, rows.map(|row| row.to_string()).join("\n")).unwrap();
+    let parsed = parse_session_file(&file).unwrap();
+    assert_eq!(parsed.messages.len(), 3);
+    assert_eq!(parsed.messages[0].role, MessageRole::System);
+    assert_eq!(parsed.messages[0].content, "[agent_mail] worker\nupdate");
+    assert_eq!(parsed.messages[1].role, MessageRole::User);
+    assert!(
+        parsed.messages[1]
+            .content
+            .starts_with("see [Image: source: sessionview-image:")
+    );
+    assert!(!parsed.messages[1].content.contains(gif));
+    assert_eq!(parsed.messages[2].role, MessageRole::User);
+    assert_eq!(parsed.messages[2].content, xml);
+}
+
+#[test]
+fn pdf_tool_result_preserves_the_file_reference_and_sibling_text() {
+    let rendered = super::content::extract_tool_result_content(
+        &serde_json::json!({"content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERg=="}},{"type":"text","text":"page one"}]}),
+        Some(
+            &serde_json::json!({"type":"pdf","file":{"filePath":"/tmp/report.pdf","base64":"JVBERg=="}}),
+        ),
+    );
+    assert!(!rendered.is_raw);
+    assert!(rendered.text.contains("/tmp/report.pdf") && rendered.text.contains("page one"));
+    assert!(!rendered.text.contains("JVBERg"));
 }

@@ -31,6 +31,9 @@ impl crate::provider::ProviderDescriptor for Descriptor {
     fn cli_command(&self) -> &'static str {
         "claude"
     }
+    fn parser_revision(&self) -> Option<&'static str> {
+        Some("2")
+    }
 }
 
 pub struct ClaudeProvider {

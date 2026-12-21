@@ -1,5 +1,4 @@
-//! Content/usage extraction: message-content → text conversion, token-usage
-//! extraction, dedup-hash helpers, and the `<persisted-output>` resolver.
+//! Message-content rendering, token-usage extraction, and deduplication hashes.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -39,15 +38,24 @@ pub(super) fn unique_hash_from_entry(entry: &Value) -> Option<String> {
     let message_id = entry
         .get("message")
         .and_then(|message| message.get("id"))
-        .and_then(|id| id.as_str())?;
-    let request_id = entry.get("requestId").and_then(|id| id.as_str())?;
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let request_id = entry
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
     Some(format!("{message_id}:{request_id}"))
 }
 
 pub(super) fn dedup_hash_from_entry(entry: &Value) -> Option<String> {
-    let base = unique_hash_from_entry(entry)?;
+    let base = unique_hash_from_entry(entry).or_else(|| {
+        entry["uuid"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("block:{id}"))
+    })?;
     // Hash the content rather than storing its full serialization in the dedup
-    // set — keeps `processed_hashes` small for sessions with large messages.
+    // set — keeps the block index small for sessions with large messages.
     let content_hash = match entry.get("message").and_then(|m| m.get("content")) {
         // `to_string` on an in-memory Value never fails in practice; if it ever
         // did, skip dedup for this entry (returns None) instead of panicking.
@@ -62,48 +70,79 @@ pub(super) fn dedup_hash_from_entry(entry: &Value) -> Option<String> {
     Some(format!("{base}:{content_hash:x}"))
 }
 
-/// Extract token usage from a message's `usage` field.
-pub(super) fn extract_token_usage(message: &Value) -> Option<TokenUsage> {
-    let value = message.get("usage")?;
-    let mut usage = crate::provider::util::token_usage_from(
-        value,
-        &crate::provider::util::UsageKeys {
-            input: &["input_tokens"],
-            output: &["output_tokens"],
-            cache_read: &["cache_read_input_tokens"],
-            cache_write: &["cache_creation_input_tokens"],
-        },
-    )?;
-    // Some lines report cache writes only in the `cache_creation` breakdown.
-    // A larger flat total wins: the breakdown may omit TTL buckets.
-    if let Some(cache_creation) = value.get("cache_creation").and_then(Value::as_object) {
-        let total = cache_creation
+/// Cache creation can be recorded as a flat count or split by TTL across main-model iterations.
+pub(super) fn extract_token_usage(value: &Value) -> Option<TokenUsage> {
+    fn split(value: &Value) -> Option<(u64, u64)> {
+        let cache = value.get("cache_creation")?.as_object()?;
+        let short = cache
             .get("ephemeral_5m_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .saturating_add(
-                cache_creation
-                    .get("ephemeral_1h_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-        let Ok(total) = u32::try_from(total) else {
-            log::warn!("Claude cache creation usage exceeds the supported token range");
+            .and_then(Value::as_u64);
+        let long = cache
+            .get("ephemeral_1h_input_tokens")
+            .and_then(Value::as_u64);
+        (short.is_some() || long.is_some()).then(|| (short.unwrap_or(0), long.unwrap_or(0)))
+    }
+
+    let mut main = value["iterations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|it| it["type"] == "message")
+        .peekable();
+    let iterated = main
+        .peek()
+        .is_some()
+        .then(|| {
+            main.try_fold((0u64, 0u64), |(short, long), it| {
+                let (s, l) = split(it)?;
+                Some((short.saturating_add(s), long.saturating_add(l)))
+            })
+        })
+        .flatten();
+    let (short, long) = iterated.or_else(|| split(value)).unwrap_or_default();
+    let cache_write = value["cache_creation_input_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(short.saturating_add(long));
+    let mut counts = [0u32; 5];
+    for (target, count) in counts.iter_mut().zip([
+        value["input_tokens"].as_u64().unwrap_or(0),
+        value["output_tokens"].as_u64().unwrap_or(0),
+        value["cache_read_input_tokens"].as_u64().unwrap_or(0),
+        cache_write,
+        long,
+    ]) {
+        let Ok(count) = u32::try_from(count) else {
+            log::warn!("Claude usage exceeds the supported token range");
             return None;
         };
-        usage.cache_creation_input_tokens = usage.cache_creation_input_tokens.max(total);
+        *target = count;
     }
-    if usage.total_tokens() == 0 {
-        return None;
-    }
-    Some(usage)
+    let [
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
+        cache_creation_1h_input_tokens,
+    ] = counts;
+    let usage = TokenUsage {
+        cache_creation_1h_input_tokens,
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
+    };
+    (usage.total_tokens() > 0).then_some(usage)
 }
 
 /// Extract text content from a message object.
 /// The `content` field can be a string or an array of typed blocks.
 /// Handles both "text" and "tool_use" content blocks.
 pub(super) fn extract_message_content(message: &Value) -> String {
-    let content = message.get("content");
+    extract_content(message.get("content"))
+}
+
+pub(super) fn extract_content(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(arr)) => {
@@ -175,115 +214,12 @@ pub(super) fn is_tool_result_message(message: &Value) -> bool {
     }
 }
 
-/// Resolve `<persisted-output>` tags by reading the referenced external file.
-/// Falls back to keeping the original content (with preview) if the file can't be read.
-/// Only paths under `~/.claude/` are allowed to prevent arbitrary file reads.
-pub fn resolve_persisted_outputs(content: &str) -> String {
-    const TAG_START: &str = "<persisted-output>";
-    const TAG_END: &str = "</persisted-output>";
-    /// Defensive guard against pathological inputs (deeply nested or
-    /// malformed tags). Any real Claude session has at most a handful
-    /// per message; values above this likely indicate a corrupt file.
-    const MAX_TAGS_PER_MESSAGE: usize = 1024;
-
-    if !content.contains(TAG_START) {
-        return content.to_string();
-    }
-
-    let mut result = String::new();
-    let mut remaining = content;
-    let mut iterations = 0usize;
-
-    while let Some(start_pos) = remaining.find(TAG_START) {
-        iterations += 1;
-        if iterations > MAX_TAGS_PER_MESSAGE {
-            log::warn!(
-                "resolve_persisted_outputs: bailing after {MAX_TAGS_PER_MESSAGE} tags; \
-                 returning remaining content unmodified"
-            );
-            result.push_str(remaining);
-            return result;
-        }
-
-        // Add everything before the tag
-        result.push_str(&remaining[..start_pos]);
-
-        let after_tag_start = &remaining[start_pos + TAG_START.len()..];
-        if let Some(end_pos) = after_tag_start.find(TAG_END) {
-            let inner = &after_tag_start[..end_pos];
-
-            // Extract file path from "Full output saved to: /path"
-            let file_content = inner
-                .lines()
-                .find_map(|line| {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix("Full output saved to: ") {
-                        Some(rest.trim().to_string())
-                    } else if trimmed.contains("saved to: ") {
-                        trimmed
-                            .split("saved to: ")
-                            .nth(1)
-                            .map(|p| p.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
-                .and_then(|path| {
-                    let canonical = match std::fs::canonicalize(&path) {
-                        Ok(canonical) => canonical,
-                        Err(error) => {
-                            log::warn!(
-                                "failed to canonicalize Claude full-output path '{path}': {error}"
-                            );
-                            return None;
-                        }
-                    };
-                    let home = dirs::home_dir()?;
-                    let allowed = [home.join(".claude"), home.join(".cc-mirror")];
-                    if !allowed.iter().any(|base| {
-                        std::fs::canonicalize(base)
-                            .ok()
-                            .is_some_and(|b| canonical.starts_with(&b))
-                    }) {
-                        return None;
-                    }
-                    match std::fs::read_to_string(&canonical) {
-                        Ok(content) => Some(content),
-                        Err(error) => {
-                            log::warn!(
-                                "failed to read Claude full-output file '{}': {error}",
-                                canonical.display()
-                            );
-                            None
-                        }
-                    }
-                });
-
-            match file_content {
-                Some(full) => result.push_str(&full),
-                None => {
-                    // Keep the original tag content as fallback
-                    result.push_str(TAG_START);
-                    result.push_str(inner);
-                    result.push_str(TAG_END);
-                }
-            }
-
-            remaining = &after_tag_start[end_pos + TAG_END.len()..];
-        } else {
-            // No closing tag found, keep everything as-is
-            result.push_str(&remaining[start_pos..]);
-            remaining = "";
-        }
-    }
-
-    result.push_str(remaining);
-    result
-}
-
 /// Extract text content from a single tool_result block.
 /// The `content` field can be a string, an array of text blocks, or absent.
-pub(super) fn extract_tool_result_content(result: &Value) -> RenderedToolOutput {
+pub(super) fn extract_tool_result_content(
+    result: &Value,
+    tool_result: Option<&Value>,
+) -> RenderedToolOutput {
     match result.get("content") {
         Some(Value::String(s)) => RenderedToolOutput::rendered(s.clone()),
         Some(Value::Array(arr)) => {
@@ -336,6 +272,32 @@ pub(super) fn extract_tool_result_content(result: &Value) -> RenderedToolOutput 
                                 );
                                 unsupported = true;
                             }
+                        }
+                    }
+                    Some("document") => {
+                        let source = &item["source"];
+                        match source["type"].as_str() {
+                            Some("base64")
+                                if source["media_type"] == "application/pdf"
+                                    && source["data"].is_string() =>
+                            {
+                                let label = tool_result
+                                    .filter(|v| v["type"] == "pdf")
+                                    .and_then(|v| v.pointer("/file/filePath"))
+                                    .and_then(Value::as_str)
+                                    .or_else(|| item["title"].as_str());
+                                parts.push(label.map_or_else(
+                                    || "[PDF]".to_owned(),
+                                    |path| format!("[PDF] {path}"),
+                                ));
+                            }
+                            Some("text") if let Some(text) = source["data"].as_str() => {
+                                parts.push(text.to_owned())
+                            }
+                            Some("url") if let Some(url) = source["url"].as_str() => {
+                                parts.push(format!("[Document] {url}"))
+                            }
+                            _ => unsupported = true,
                         }
                     }
                     Some("tool_reference") => {

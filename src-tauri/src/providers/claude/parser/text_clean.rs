@@ -71,6 +71,10 @@ pub(super) fn extract_teammate_mail(raw: &str) -> Option<Vec<String>> {
         return None;
     }
 
+    Some(teammate_mail_blocks(raw))
+}
+
+pub(super) fn teammate_mail_blocks(raw: &str) -> Vec<String> {
     const TAGS: [&str; 2] = ["teammate-message", "agent-message"];
     let mut mails = Vec::new();
     let mut rest = raw;
@@ -107,7 +111,7 @@ pub(super) fn extract_teammate_mail(raw: &str) -> Option<Vec<String>> {
     if mails.is_empty() {
         mails.push(format!("[agent_mail]\n{}", raw.trim()));
     }
-    Some(mails)
+    mails
 }
 
 fn extract_attr_value(tag: &str, attr: &str) -> Option<String> {
