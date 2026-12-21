@@ -1,13 +1,24 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.0] - Unreleased
 
 ### Added
 
 - Qoder (international) sessions include tools, images, API errors, compactions and linked subagents. Calls with zeroed counters contribute only to the call count. On macOS and Windows, SessionView uses the desktop task title when available and opens matching local tasks in Qoder Desktop. CLI sessions resume with their own configuration directory. Subagents resume their parent session.
+- The timeline shows reasoning effort and agent stop events when recorded.
+
+### Changed
+
+- Usage estimates account for Codex service tiers and one-hour Claude cache writes. Embedded images share a content-based cache in the active data directory.
+- The headless server is available as a standalone download with SHA-256 checksums on GitHub Releases. npm publishing is paused for this release.
 
 ### Fixed
 
+- Older databases upgrade in place, including after an interrupted migration. Favorites and custom titles survive the index refresh.
+- Claude Code and CC-Mirror count streamed responses and requests replayed by subagents once across incremental scans. Subagents resume their parent session in its project directory.
+- Codex matches response records to token snapshots and accounts for work performed before a rollback. Active sessions show consistent message counts and usage in the timeline, details and exports.
+- Opening a session at the latest messages preserves tool results, permission changes and page boundaries. Claude Code retains queued prompts and attachments.
+- Sessions keep their original workspace when indexing multiple home directories. Windows terminal launches preserve project paths with spaces, Unicode and special characters.
 - Mermaid diagrams render multiline labels in the macOS session timeline. Packaged builds render KaTeX fractions and set operators.
 - JSON and Markdown exports preserve quotes, line breaks and backslashes while masking home paths. Markdown includes session-level usage such as Qoder compactions.
 
