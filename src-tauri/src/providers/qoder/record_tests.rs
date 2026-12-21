@@ -259,6 +259,21 @@ fn qoder_compact_boundary_usage_event_normalises_cache_inclusive_input() {
     assert_eq!(loaded.token_totals.cache_read_tokens, 927_363);
     assert_eq!(loaded.token_totals.cache_write_tokens, 1_000);
     assert_eq!(loaded.token_totals.output_tokens, 8_935);
+
+    let mut empty: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
+    empty["compactUsage"] = serde_json::json!({"input_tokens":0,"output_tokens":0});
+    let replay = [
+        lines[0].clone(),
+        lines[1].clone(),
+        empty.to_string(),
+        lines[2].clone(),
+        empty.to_string(),
+    ];
+    fs::write(&file, replay.join("\n")).unwrap();
+    let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).unwrap();
+    assert_eq!(parsed.usage_events.len(), 1);
+    assert_eq!(parsed.usage_events[0].input_tokens, 1_971);
+    assert_eq!(parsed.usage_events[0].cache_read_input_tokens, 927_363);
 }
 
 #[test]

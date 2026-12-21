@@ -1,7 +1,7 @@
 //! Qoder writes one usage object at the end of a possibly multi-record model call.
 //! Explicit zero counters identify a completed call with no measured token usage.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -17,7 +17,7 @@ struct ClosedCall {
 pub(crate) struct QoderUsage {
     pub(crate) events: Vec<UsageEvent>,
     pub(crate) active_model: Option<String>,
-    seen_compactions: HashSet<String>,
+    compactions: HashMap<String, usize>,
     calls: HashMap<String, ClosedCall>,
 }
 
@@ -58,12 +58,7 @@ impl QoderUsage {
             }
             message.token_usage = Some(usage.clone());
             message.usage_hash.clone_from(&event.usage_hash);
-        } else if usage.total_tokens()
-            <= event.input_tokens
-                + event.output_tokens
-                + event.cache_read_input_tokens
-                + event.cache_creation_input_tokens
-        {
+        } else if usage.total_tokens() <= event_total(event) {
             return true;
         }
         event.input_tokens = u64::from(usage.input_tokens);
@@ -125,15 +120,24 @@ impl QoderUsage {
             .as_str()
             .filter(|id| !id.is_empty())
             .map(|id| format!("compact:{id}"));
-        if let Some(id) = &key
-            && !self.seen_compactions.insert(id.clone())
-        {
-            return;
-        }
+        let total = totals.input_tokens + totals.output_tokens;
         totals.input_tokens = totals
             .input_tokens
             .saturating_sub(totals.cache_read_tokens)
             .saturating_sub(totals.cache_write_tokens);
+        if let Some(id) = &key {
+            if let Some(&index) = self.compactions.get(id) {
+                let previous = &mut self.events[index];
+                if total > event_total(previous) {
+                    previous.input_tokens = totals.input_tokens;
+                    previous.output_tokens = totals.output_tokens;
+                    previous.cache_read_input_tokens = totals.cache_read_tokens;
+                    previous.cache_creation_input_tokens = totals.cache_write_tokens;
+                }
+                return;
+            }
+            self.compactions.insert(id.clone(), self.events.len());
+        }
         let model = entry["model"]
             .as_str()
             .map(str::trim)
@@ -150,6 +154,13 @@ impl QoderUsage {
         }
         self.events.push(event(timestamp, model, key, totals));
     }
+}
+
+fn event_total(event: &UsageEvent) -> u64 {
+    event.input_tokens
+        + event.output_tokens
+        + event.cache_read_input_tokens
+        + event.cache_creation_input_tokens
 }
 
 fn event(

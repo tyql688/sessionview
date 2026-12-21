@@ -43,7 +43,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "qoder"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("7")
+        Some("8")
     }
 }
 
