@@ -22,7 +22,14 @@ pub(crate) fn lossy_norm(path: &Path) -> String {
     } else {
         s.into_owned()
     };
-    stripped.to_ascii_lowercase()
+    let mut normalized = stripped.to_ascii_lowercase();
+    if normalized.starts_with(r"\\")
+        || normalized.starts_with("//")
+        || matches!(normalized.as_bytes().get(1..3), Some(br":\") | Some(b":/"))
+    {
+        normalized = normalized.replace('/', r"\");
+    }
+    normalized
 }
 
 /// Whether `path` equals `base` or lies strictly under it, comparing the
@@ -67,6 +74,22 @@ mod tests {
             lossy_norm(&PathBuf::from("/tmp/Images/a.PNG")),
             "/tmp/images/a.png"
         );
+    }
+
+    #[test]
+    fn mixed_windows_separators_match_the_verbatim_path() {
+        assert!(norm_starts_with(
+            &PathBuf::from(r"\\?\C:\Users\示例\.qoder\projects"),
+            &PathBuf::from("c:/users/示例/.qoder"),
+        ));
+        assert!(norm_starts_with(
+            &PathBuf::from(r"\\?\UNC\SERVER\Share\.qoder"),
+            &PathBuf::from("//server/share"),
+        ));
+        assert!(!norm_starts_with(
+            &PathBuf::from(r"/home/person\name/project"),
+            &PathBuf::from("/home/person/name"),
+        ));
     }
 
     #[test]

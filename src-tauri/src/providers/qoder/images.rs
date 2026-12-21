@@ -165,8 +165,7 @@ fn matches_file(recorded: &str, expected: &Path) -> bool {
     #[cfg(windows)]
     {
         use crate::services::path_norm::lossy_norm;
-        lossy_norm(Path::new(recorded)).replace('/', "\\")
-            == lossy_norm(expected).replace('/', "\\")
+        lossy_norm(Path::new(recorded)) == lossy_norm(expected)
     }
     #[cfg(not(windows))]
     {
