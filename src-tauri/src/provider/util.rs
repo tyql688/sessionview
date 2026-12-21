@@ -300,6 +300,7 @@ pub(crate) fn token_usage_from(value: &Value, keys: &UsageKeys) -> Option<TokenU
         return None;
     }
     Some(TokenUsage {
+        cache_creation_1h_input_tokens: 0,
         input_tokens: input.unwrap_or(0) as u32,
         output_tokens: output.unwrap_or(0) as u32,
         cache_read_input_tokens: cache_read.unwrap_or(0) as u32,

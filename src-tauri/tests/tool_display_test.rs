@@ -46,6 +46,7 @@ fn assistant_message(content: &str) -> Message {
         tool_input: None,
         tool_metadata: None,
         token_usage: Some(TokenUsage {
+            cache_creation_1h_input_tokens: 0,
             input_tokens: 1,
             output_tokens: 2,
             cache_creation_input_tokens: 3,

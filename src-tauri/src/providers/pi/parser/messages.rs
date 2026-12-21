@@ -127,6 +127,7 @@ fn push_assistant_message(
     let timestamp = format_millis_timestamp(assistant.timestamp);
     let mut usage_target_idx: Option<usize> = None;
     let token_usage = assistant.usage.as_ref().map(|u| TokenUsage {
+        cache_creation_1h_input_tokens: 0,
         input_tokens: u.input as u32,
         output_tokens: u.output as u32,
         cache_creation_input_tokens: u.cache_write as u32,

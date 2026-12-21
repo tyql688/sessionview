@@ -180,6 +180,7 @@ pub(super) fn codex_token_usage_from_counts(counts: CodexRawUsageCounts) -> Opti
     }
 
     Some(TokenUsage {
+        cache_creation_1h_input_tokens: 0,
         input_tokens: token_count_to_u32("input_tokens", counts.input - cache_total)?,
         output_tokens: token_count_to_u32("output_tokens", counts.output)?,
         cache_read_input_tokens: token_count_to_u32("cache_read_input_tokens", counts.cache_read)?,

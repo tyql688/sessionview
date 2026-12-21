@@ -502,6 +502,7 @@ fn attach_turn_usage(
         return;
     };
     message.token_usage = Some(TokenUsage {
+        cache_creation_1h_input_tokens: 0,
         input_tokens: turn.input_tokens as u32,
         output_tokens: turn.output_tokens as u32,
         cache_creation_input_tokens: turn.cache_creation_tokens as u32,

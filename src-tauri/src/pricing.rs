@@ -12,8 +12,11 @@
 //! is allowed to alias.
 
 mod cost;
+mod request;
 
+pub(crate) use cost::resolve_request_cost;
 pub use cost::{CostSource, RecordedCost, resolve_cost};
+pub(crate) use request::RequestBilling;
 
 use std::collections::HashMap;
 
@@ -24,6 +27,8 @@ pub const PRICING_CATALOG_URL: &str = "https://models.dev/api.json";
 pub const PRICING_CATALOG_JSON_KEY: &str = "pricing_catalog_json";
 pub const PRICING_CATALOG_UPDATED_AT_KEY: &str = "pricing_catalog_updated_at";
 pub const PRICING_CATALOG_MODEL_COUNT_KEY: &str = "pricing_catalog_model_count";
+pub const PRICING_CATALOG_FORMAT_KEY: &str = "pricing_catalog_format";
+pub const PRICING_CATALOG_FORMAT: &str = "2";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelPricing {
@@ -42,6 +47,8 @@ pub struct ModelPricing {
 /// rather than written as `null`; a missing field reads back as `None`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RemoteModelPricing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_pricing: Option<request::RequestSchedule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,6 +108,8 @@ pub fn parse_catalog(json: &str) -> Result<PricingCatalog, serde_json::Error> {
 
 #[derive(Deserialize)]
 struct ModelsDevCost {
+    #[serde(default)]
+    tiers: Vec<request::CatalogTier>,
     input: Option<f64>,
     output: Option<f64>,
     cache_read: Option<f64>,
@@ -110,6 +119,7 @@ struct ModelsDevCost {
 #[derive(Deserialize)]
 struct ModelsDevModel {
     cost: Option<ModelsDevCost>,
+    experimental: Option<request::Experimental>,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +201,10 @@ pub fn parse_models_dev(json: &str) -> Result<PricingCatalog, serde_json::Error>
             }
 
             let pricing = RemoteModelPricing {
+                request_pricing: request::RequestSchedule::from_model(
+                    cost,
+                    model.experimental.as_ref(),
+                ),
                 input_cost_per_token: input.map(|v| v / 1_000_000.0),
                 output_cost_per_token: output.map(|v| v / 1_000_000.0),
                 cache_read_input_token_cost: cost
@@ -310,17 +324,22 @@ fn model_pricing_from_remote(remote: &RemoteModelPricing) -> Option<ModelPricing
 /// stripping, variant suffix stripping) lives in `lookup_pricing`'s
 /// candidate pipeline so the resolution order is explicit and
 /// deterministic regardless of HashMap seed.
-fn lookup_exact(catalog: &PricingCatalog, model: &str) -> Option<ModelPricing> {
-    let normalized = normalize_model_key(model);
-    catalog.get(&normalized).and_then(model_pricing_from_remote)
+pub fn lookup_pricing(catalog: Option<&PricingCatalog>, model: &str) -> Option<ModelPricing> {
+    model_pricing_from_remote(lookup_remote(catalog, model)?)
 }
 
-pub fn lookup_pricing(catalog: Option<&PricingCatalog>, model: &str) -> Option<ModelPricing> {
+fn lookup_remote<'a>(
+    catalog: Option<&'a PricingCatalog>,
+    model: &str,
+) -> Option<&'a RemoteModelPricing> {
     let catalog = catalog?;
 
     // 1. Exact key / version-stripped variants.
     for candidate in model_match_variants(model) {
-        if let Some(pricing) = lookup_exact(catalog, &candidate) {
+        if let Some(pricing) = catalog
+            .get(&candidate)
+            .filter(|p| p.input_cost_per_token.is_some() && p.output_cost_per_token.is_some())
+        {
             return Some(pricing);
         }
     }
@@ -329,7 +348,10 @@ pub fn lookup_pricing(catalog: Option<&PricingCatalog>, model: &str) -> Option<M
     let normalized = normalize_model_key(model);
     if let Some(base) = strip_variant_suffix(&normalized) {
         for candidate in model_match_variants(&base) {
-            if let Some(pricing) = lookup_exact(catalog, &candidate) {
+            if let Some(pricing) = catalog
+                .get(&candidate)
+                .filter(|p| p.input_cost_per_token.is_some() && p.output_cost_per_token.is_some())
+            {
                 return Some(pricing);
             }
         }
@@ -349,6 +371,10 @@ pub fn estimate_cost_with_catalog(
     let Some(p) = lookup_pricing(catalog, model) else {
         return 0.0;
     };
+    base_cost(p, input, output, cache_read, cache_write)
+}
+
+fn base_cost(p: ModelPricing, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
     component_cost(input, p.input, p.input_above_threshold, p.threshold_tokens)
         + component_cost(
             output,

@@ -442,6 +442,7 @@ fn attach_message_usage(
     };
     if let Some(message) = messages.get_mut(target) {
         message.token_usage = Some(TokenUsage {
+            cache_creation_1h_input_tokens: 0,
             input_tokens: input,
             output_tokens: output,
             cache_read_input_tokens: cache_read,

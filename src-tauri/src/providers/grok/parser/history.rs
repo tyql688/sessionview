@@ -247,6 +247,7 @@ impl HistoryBuilder {
             .unwrap_or(0);
         if let Some(message) = self.messages.get_mut(idx) {
             message.token_usage = Some(TokenUsage {
+                cache_creation_1h_input_tokens: 0,
                 input_tokens: input as u32,
                 // reasoningTokens is already a subset of outputTokens.
                 output_tokens: output as u32,

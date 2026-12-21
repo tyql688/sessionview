@@ -92,6 +92,7 @@ pub(crate) struct WireCost {
 impl WireUsage {
     pub(super) fn into_token_usage(self) -> TokenUsage {
         TokenUsage {
+            cache_creation_1h_input_tokens: 0,
             input_tokens: self.input,
             output_tokens: self.output,
             cache_creation_input_tokens: self.cache_write,

@@ -1,4 +1,8 @@
-use super::{PricingCatalog, estimate_cost_with_catalog, lookup_pricing};
+use super::{
+    PricingCatalog, lookup_remote,
+    request::{self, RequestBilling},
+};
+use crate::models::TokenTotals;
 
 /// A bill reported by the service and an SDK's local estimate have different
 /// authority. In particular, SDKs also write zero when their rate is unknown.
@@ -30,6 +34,27 @@ pub fn resolve_cost(
     cache_read: u64,
     cache_write: u64,
 ) -> ResolvedCost {
+    resolve_request_cost(
+        recorded,
+        catalog,
+        model,
+        TokenTotals {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+        },
+        RequestBilling::Standard,
+    )
+}
+
+pub(crate) fn resolve_request_cost(
+    recorded: Option<RecordedCost>,
+    catalog: Option<&PricingCatalog>,
+    model: &str,
+    tokens: TokenTotals,
+    billing: RequestBilling<'_>,
+) -> ResolvedCost {
     match recorded {
         Some(RecordedCost::Reported(usd)) if usd.is_finite() && usd >= 0.0 => {
             return ResolvedCost {
@@ -52,9 +77,11 @@ pub fn resolve_cost(
         }
         _ => {}
     }
-    if lookup_pricing(catalog, model).is_some() {
+    if let Some(usd) =
+        lookup_remote(catalog, model).and_then(|row| request::estimate(row, model, tokens, billing))
+    {
         return ResolvedCost {
-            usd: estimate_cost_with_catalog(catalog, model, input, output, cache_read, cache_write),
+            usd,
             source: CostSource::Estimated,
         };
     }

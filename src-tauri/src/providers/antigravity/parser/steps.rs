@@ -447,6 +447,7 @@ impl AntigravityScanAccum {
                 self.messages.push(Message {
                     timestamp: timestamp_str.clone(),
                     token_usage: Some(TokenUsage {
+                        cache_creation_1h_input_tokens: 0,
                         input_tokens,
                         output_tokens,
                         cache_creation_input_tokens: 0,
@@ -492,6 +493,7 @@ impl AntigravityScanAccum {
                     let input_tokens = (self.context_chars / 4).max(1) as u32;
                     let output_tokens = (thinking_len / 4).max(1) as u32;
                     Some(TokenUsage {
+                        cache_creation_1h_input_tokens: 0,
                         input_tokens,
                         output_tokens,
                         cache_creation_input_tokens: 0,

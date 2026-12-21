@@ -79,6 +79,7 @@ fn row(
         model: "mai-code-1.1-flash".to_string(),
         created_at: created_at.to_string(),
         usage: TokenUsage {
+            cache_creation_1h_input_tokens: 0,
             input_tokens: input,
             output_tokens: output,
             cache_read_input_tokens: read,

@@ -417,6 +417,7 @@ impl ScanAccum {
                 let event = &self.usage_events[index];
                 let clamp = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
                 TokenUsage {
+                    cache_creation_1h_input_tokens: 0,
                     input_tokens: clamp(event.input_tokens),
                     output_tokens: clamp(event.output_tokens),
                     cache_read_input_tokens: clamp(event.cache_read_input_tokens),

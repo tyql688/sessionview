@@ -218,14 +218,20 @@ pub fn default_compute_token_stats_from_messages(
         // Message-attached usage has no wire cost field today (Claude/Cursor/…);
         // resolve_cost falls through to the catalog estimate. When a
         // provider later attaches cost on TokenUsage, plumb it here the same way.
-        let cost = pricing::resolve_cost(
+        let mut tokens = TokenTotals::default();
+        tokens.add_usage(usage);
+        let cost = pricing::resolve_request_cost(
             None,
             pricing_catalog,
             &entry.model,
-            usage.input_tokens as u64,
-            usage.output_tokens as u64,
-            usage.cache_read_input_tokens as u64,
-            usage.cache_creation_input_tokens as u64,
+            tokens,
+            if usage.cache_creation_1h_input_tokens > 0 {
+                pricing::RequestBilling::Claude {
+                    one_hour_writes: u64::from(usage.cache_creation_1h_input_tokens),
+                }
+            } else {
+                pricing::RequestBilling::Standard
+            },
         );
         entry.add_cost(cost.usd, cost.source, 1);
     }

@@ -257,6 +257,7 @@ fn make_session(meta_model: Option<&str>, messages: Vec<Message>) -> ParsedSessi
 
 fn token_usage(input: u32, output: u32) -> Option<TokenUsage> {
     Some(TokenUsage {
+        cache_creation_1h_input_tokens: 0,
         input_tokens: input,
         output_tokens: output,
         cache_creation_input_tokens: 0,

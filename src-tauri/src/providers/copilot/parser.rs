@@ -556,6 +556,7 @@ fn disjoint_usage(usage: &TokenUsage) -> Option<TokenUsage> {
         .cache_read_input_tokens
         .saturating_add(usage.cache_creation_input_tokens);
     let normalized = TokenUsage {
+        cache_creation_1h_input_tokens: 0,
         input_tokens: usage.input_tokens.saturating_sub(cache_total),
         output_tokens: usage.output_tokens,
         cache_read_input_tokens: usage.cache_read_input_tokens,

@@ -95,6 +95,11 @@ pub async fn get_pricing_catalog_status(state: AppState) -> CommandResult<Pricin
         Ok(PricingCatalogStatus {
             updated_at,
             model_count,
+            needs_refresh: state
+                .db
+                .get_meta(crate::pricing::PRICING_CATALOG_FORMAT_KEY)?
+                .as_deref()
+                != Some(crate::pricing::PRICING_CATALOG_FORMAT),
         })
     })
     .await
@@ -133,6 +138,7 @@ async fn refresh_pricing_and_usage(state: AppState) -> CommandResult<PricingCata
     // provider before Client construction; updater checks may run later.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
+        .user_agent(concat!("sessionview/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .context("failed to build pricing catalog client")?;
@@ -165,6 +171,7 @@ async fn refresh_pricing_and_usage(state: AppState) -> CommandResult<PricingCata
                 (PRICING_CATALOG_JSON_KEY, body),
                 (PRICING_CATALOG_UPDATED_AT_KEY, stored_updated_at),
                 (PRICING_CATALOG_MODEL_COUNT_KEY, model_count.to_string()),
+                (crate::pricing::PRICING_CATALOG_FORMAT_KEY, crate::pricing::PRICING_CATALOG_FORMAT.to_owned()),
             ] {
                 conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [&key, &value.as_str()])?;
             }
@@ -178,6 +185,7 @@ async fn refresh_pricing_and_usage(state: AppState) -> CommandResult<PricingCata
     Ok(PricingCatalogStatus {
         updated_at: Some(updated_at),
         model_count,
+        needs_refresh: false,
     })
 }
 

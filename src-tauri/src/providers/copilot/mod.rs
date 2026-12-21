@@ -170,6 +170,7 @@ fn read_usage_rows(
         let row_id: i64 = row.get(0)?;
         let usage = match (count(4)?, count(5)?, count(6)?, count(7)?) {
             (Some(input), Some(output), Some(read), Some(write)) => Some(TokenUsage {
+                cache_creation_1h_input_tokens: 0,
                 input_tokens: input,
                 output_tokens: output,
                 cache_read_input_tokens: read,

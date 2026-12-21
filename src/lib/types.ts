@@ -64,6 +64,7 @@ export type MessageRole = "user" | "assistant" | "tool" | "system";
 type MessageKind = "command_input" | "command_output";
 
 export interface TokenUsage {
+  cache_creation_1h_input_tokens?: number;
   input_tokens: number;
   output_tokens: number;
   cache_creation_input_tokens: number;
@@ -178,6 +179,7 @@ export interface IndexStats {
 }
 
 export interface PricingCatalogStatus {
+  needs_refresh: boolean;
   updated_at: string | null;
   model_count: number;
 }

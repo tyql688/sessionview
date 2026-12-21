@@ -166,6 +166,7 @@ mod tests {
                 assistant_with_usage(
                     "first reply",
                     TokenUsage {
+                        cache_creation_1h_input_tokens: 0,
                         input_tokens: 1_200,
                         output_tokens: 800,
                         cache_read_input_tokens: 2_000_000,
@@ -175,6 +176,7 @@ mod tests {
                 assistant_with_usage(
                     "second reply",
                     TokenUsage {
+                        cache_creation_1h_input_tokens: 0,
                         input_tokens: 300,
                         output_tokens: 200,
                         cache_read_input_tokens: 0,

@@ -101,9 +101,9 @@ export function createSyncManager(callbacks: SyncCallbacks) {
       toastError(String(error));
       return null;
     });
-    if (!pricing || pricing.updated_at) return;
+    if (!pricing || (pricing.updated_at && !pricing.needs_refresh)) return;
 
-    toastInfo(t("usage.firstUseBootstrap"));
+    if (!pricing.updated_at) toastInfo(t("usage.firstUseBootstrap"));
     // The catalog fetch is a single short HTTP request but flaky networks are
     // common; retry with linear backoff before deferring to the next launch.
     const PRICING_FETCH_ATTEMPTS = 3;

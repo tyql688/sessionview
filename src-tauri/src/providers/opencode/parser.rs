@@ -342,6 +342,7 @@ pub(crate) fn extract_tokens(msg_json: &serde_json::Value) -> Option<TokenUsage>
         return None;
     }
     Some(TokenUsage {
+        cache_creation_1h_input_tokens: 0,
         input_tokens,
         output_tokens,
         cache_read_input_tokens: count(

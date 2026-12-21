@@ -85,6 +85,9 @@ pub enum MessageKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenUsage {
+    /// One-hour writes included in the cache creation total.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cache_creation_1h_input_tokens: u32,
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub cache_creation_input_tokens: u32,
@@ -92,6 +95,9 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    pub(crate) fn cumulative_rank(&self) -> (u64, u32) {
+        (self.total_tokens(), self.cache_creation_1h_input_tokens)
+    }
     pub fn total_tokens(&self) -> u64 {
         u64::from(self.input_tokens)
             + u64::from(self.output_tokens)
@@ -228,14 +234,7 @@ pub struct Message {
     pub token_usage: Option<TokenUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// `messageId:requestId` hash for cross-file usage deduplication.
-    ///
-    /// `None` means the source provider does not expose a stable `(messageId, requestId)`
-    /// pair — this is the norm for Codex / Antigravity / Kimi, where
-    /// sessions are not split across files and usage rows cannot collide. Only Claude and
-    /// OpenCode populate `Some(..)`. `None` here is *not* the CLAUDE.md "placeholder when a
-    /// real value should be computed" antipattern — it is an explicit "unsupported" marker
-    /// and `indexer.rs::compute_token_stats` simply skips dedup for those rows.
+    /// Stable provider response identity for deduplicating usage across streamed blocks and session files.
     #[serde(skip, default)]
     pub usage_hash: Option<String>,
 }
@@ -321,11 +320,11 @@ pub fn dedup_usage_messages(messages: &[Message]) -> Vec<&Message> {
         };
         match best_index.get(hash) {
             Some(&index) => {
-                let kept_total = deduped[index]
+                let kept = deduped[index]
                     .token_usage
                     .as_ref()
-                    .map_or(0, TokenUsage::total_tokens);
-                if usage.total_tokens() > kept_total {
+                    .map(TokenUsage::cumulative_rank);
+                if Some(usage.cumulative_rank()) > kept {
                     deduped[index] = message;
                 }
             }
@@ -381,6 +380,7 @@ mod tests {
 
     fn usage(input: u32, output: u32, cache_read: u32, cache_write: u32) -> TokenUsage {
         TokenUsage {
+            cache_creation_1h_input_tokens: 0,
             input_tokens: input,
             output_tokens: output,
             cache_read_input_tokens: cache_read,
@@ -526,6 +526,7 @@ pub struct IndexStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PricingCatalogStatus {
+    pub needs_refresh: bool,
     pub updated_at: Option<String>,
     pub model_count: u64,
 }
