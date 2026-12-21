@@ -96,17 +96,22 @@ pub fn export_markdown(detail: &SessionDetail, output_path: &Path) -> anyhow::Re
 mod tests {
     use super::*;
     use crate::models::{Provider, SessionMeta, TokenUsage};
+    use chrono::{Local, TimeZone};
 
     fn synthetic_meta() -> SessionMeta {
+        let created_at = Local
+            .with_ymd_and_hms(2026, 1, 2, 12, 34, 0)
+            .single()
+            .unwrap()
+            .timestamp();
         SessionMeta {
             id: "11111111-1111-4111-a111-111111111111".into(),
             provider: Provider::Claude,
             title: "Refactor the parser".into(),
             project_path: "/home/dev/proj".into(),
             project_name: "proj".into(),
-            // 2026-01-02 03:04:05 UTC — fixed so the rendered date line is deterministic.
-            created_at: 1_767_322_245,
-            updated_at: 1_767_322_245,
+            created_at,
+            updated_at: created_at,
             message_count: 3,
             file_size_bytes: 0,
             source_path: "/home/dev/proj/session.jsonl".into(),
@@ -150,8 +155,7 @@ mod tests {
         assert!(out.contains("- **Project**: proj\n"));
         assert!(out.contains("- **Messages**: 3\n"));
         assert!(out.contains("- **Session ID**: 11111111-1111-4111-a111-111111111111\n"));
-        // created_at > 0 so a Date line is emitted (format_epoch produces YYYY-MM-DD HH:MM).
-        assert!(out.contains("- **Date**: 2026-01-02 "));
+        assert!(out.contains("- **Date**: 2026-01-02 12:34\n"));
     }
 
     #[test]
