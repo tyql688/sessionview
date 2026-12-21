@@ -151,6 +151,64 @@ fn index_content_revision_refreshes_unchanged_sources_once() {
 }
 
 #[test]
+fn claude_incremental_scan_counts_parent_usage_once_when_a_subagent_changes() {
+    use crate::db::queries::UsageBucketBounds;
+    use crate::providers::claude::ClaudeProvider;
+    use std::fs;
+
+    let dir = TempDir::new().unwrap();
+    let project = dir.path().join(".claude/projects/example");
+    let children = project.join("parent/subagents/workflows/workflow-a");
+    fs::create_dir_all(&children).unwrap();
+    let parent = project.join("parent.jsonl");
+    let child = children.join("agent-example.jsonl");
+    let response = |id: &str, output: u32| {
+        serde_json::json!({
+            "type": "assistant", "timestamp": "2026-09-01T00:00:00Z",
+            "requestId": format!("request-{id}"),
+            "message": {"id": id, "model": "claude-test", "content": "done",
+                        "usage": {"input_tokens": 10, "output_tokens": output}}
+        })
+    };
+    fs::write(&parent, response("shared", 50).to_string()).unwrap();
+    fs::write(&child, response("shared", 2).to_string()).unwrap();
+    fs::write(
+        project.join("other.jsonl"),
+        response("other", 5).to_string(),
+    )
+    .unwrap();
+    let db = Arc::new(Database::open(dir.path()).unwrap());
+    let indexer = super::Indexer::new(
+        db.clone(),
+        vec![Box::new(ClaudeProvider::with_home(dir.path().to_owned()))],
+        dir.path().to_owned(),
+    );
+    let totals = || {
+        let rows = db
+            .usage_by_model(&["claude".into()], UsageBucketBounds::default())
+            .unwrap();
+        (rows[0].input_tokens, rows[0].output_tokens)
+    };
+    assert_eq!(indexer.reindex().unwrap(), 3);
+    assert_eq!(totals(), (20, 55));
+    assert_eq!(indexer.reindex().unwrap(), 0);
+
+    fs::write(
+        &child,
+        format!("{}\n{}", response("shared", 2), response("own", 8)),
+    )
+    .unwrap();
+    let changed = indexer.reindex().unwrap();
+    assert_eq!(totals(), (30, 63));
+    assert_eq!(changed, 2);
+    assert_eq!(indexer.reindex().unwrap(), 0);
+
+    fs::rename(parent, dir.path().join("archived.jsonl")).unwrap();
+    assert_eq!(indexer.reindex().unwrap(), 1);
+    assert_eq!(totals(), (30, 15));
+}
+
+#[test]
 fn codex_parser_revision_refreshes_unchanged_sources_once() {
     let dir = TempDir::new().unwrap();
     let db = Arc::new(Database::open(dir.path()).unwrap());

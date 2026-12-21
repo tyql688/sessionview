@@ -1,14 +1,14 @@
 pub(crate) mod images;
 pub mod parser;
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use std::collections::HashMap;
-
 use crate::models::Provider;
+use crate::provider::util::subagents_ancestor;
 use crate::provider::{
     LoadedSession, ParsedSession, ProviderError, ScanOutcome, SessionProvider, SourceState,
     partition_files_by_freshness,
@@ -32,7 +32,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "claude"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("2")
+        Some("3")
     }
 }
 
@@ -98,6 +98,13 @@ pub(super) fn project_transcripts(projects: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn transcript_root(path: &Path) -> PathBuf {
+    subagents_ancestor(path)
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| path.with_extension(""))
+}
+
 impl SessionProvider for ClaudeProvider {
     fn provider(&self) -> Provider {
         Provider::Claude
@@ -108,22 +115,37 @@ impl SessionProvider for ClaudeProvider {
     }
 
     fn scan_all(&self) -> Result<Vec<ParsedSession>, ProviderError> {
-        let all_files = project_transcripts(&self.projects_dir());
-
-        let sessions: Vec<ParsedSession> = all_files
-            .par_iter()
-            .filter_map(|path| parser::parse_session_file(path))
-            .collect();
-
-        Ok(sessions)
+        self.scan_incremental(&HashMap::new())
+            .map(|scan| scan.parsed)
     }
 
     fn scan_incremental(
         &self,
         known: &HashMap<String, SourceState>,
     ) -> Result<ScanOutcome, ProviderError> {
-        let all_files = project_transcripts(&self.projects_dir());
-        let (to_parse, unchanged_source_paths) = partition_files_by_freshness(all_files, known);
+        let projects = self.projects_dir();
+        let files = project_transcripts(&projects);
+        let (mut to_parse, mut unchanged_source_paths) = partition_files_by_freshness(files, known);
+        // Subagents can replay part of their parent's response. The indexer
+        // deduplicates request IDs within a batch, so a new, changed or missing
+        // transcript invalidates the whole group, including workflow agents.
+        let unchanged: HashSet<_> = unchanged_source_paths.iter().collect();
+        let mut dirty: HashSet<_> = to_parse.iter().map(|path| transcript_root(path)).collect();
+        for path in known.keys() {
+            if !unchanged.contains(path) && Path::new(path).starts_with(&projects) {
+                dirty.insert(transcript_root(Path::new(path)));
+            }
+        }
+        if !dirty.is_empty() {
+            unchanged_source_paths.retain(|path| {
+                if dirty.contains(&transcript_root(Path::new(path))) {
+                    to_parse.push(PathBuf::from(path));
+                    return false;
+                }
+                true
+            });
+        }
+        to_parse.sort_unstable();
         let parsed: Vec<ParsedSession> = to_parse
             .par_iter()
             .filter_map(|path| parser::parse_session_file(path))
