@@ -178,19 +178,17 @@ fn infer_tool_name_from_orphan_result(result: Option<&Value>, use_id: Option<&st
     match (inferred, use_id) {
         (Some(name), _) => {
             log::debug!(
-                "Claude tool_result has no matching tool_use (use_id={use_id:?}); heuristic inferred name {name:?}"
+                "tool_result has no matching tool_use (use_id={use_id:?}); heuristic inferred name {name:?}"
             );
             name.to_string()
         }
         (None, Some(id)) => {
-            log::debug!(
-                "Claude tool_result has no matching tool_use; falling back to use_id={id:?}"
-            );
+            log::debug!("tool_result has no matching tool_use; falling back to use_id={id:?}");
             id.to_string()
         }
         (None, None) => {
             log::warn!(
-                "Claude tool_result has no matching tool_use and no use_id — emitting as UnknownToolResult"
+                "tool_result has no matching tool_use and no use_id — emitting as UnknownToolResult"
             );
             "UnknownToolResult".to_string()
         }
@@ -292,6 +290,16 @@ pub(super) fn handle_user_message(
         append_system_message(state, format!("[context_compacted]\n{text}"), timestamp);
         return;
     }
+    // Desktop identifies typed prompts explicitly. They can legitimately
+    // contain system tags, command examples or configuration keys.
+    if state.format == TranscriptFormat::Qoder
+        && entry["origin"]["kind"] == "human"
+        && entry["isMeta"] != true
+    {
+        flush_pending(state);
+        push_user_message(state, text, timestamp);
+        return;
+    }
     // Teammate mail from another Claude session is likewise harness-injected
     // as a user turn; surface each block as an [agent_mail] system row.
     if let Some(mails) = extract_teammate_mail(&text) {
@@ -326,22 +334,14 @@ pub(super) fn handle_user_message(
             && contains_image_source(&text)
         {
             append_user_message(
-                &mut state.messages,
-                &mut state.content_parts,
-                &mut state.first_user_message,
+                state,
                 merge_image_placeholders_with_sources(&pending_text, &text),
                 pending_timestamp,
             );
             return;
         }
 
-        append_user_message(
-            &mut state.messages,
-            &mut state.content_parts,
-            &mut state.first_user_message,
-            pending_text,
-            pending_timestamp,
-        );
+        append_user_message(state, pending_text, pending_timestamp);
     }
 
     if contains_image_placeholder_without_source(&text) {
@@ -350,13 +350,7 @@ pub(super) fn handle_user_message(
     }
 
     if !is_meta || contains_image_source(&text) {
-        append_user_message(
-            &mut state.messages,
-            &mut state.content_parts,
-            &mut state.first_user_message,
-            text,
-            timestamp,
-        );
+        append_user_message(state, text, timestamp);
     }
 }
 
@@ -491,38 +485,22 @@ pub(super) fn handle_pr_link(entry: &Value, state: &mut ParseState, timestamp: O
 /// Flush any pending user message that was waiting for an image-source merge.
 pub(super) fn flush_pending(state: &mut ParseState) {
     if let Some((text, timestamp)) = state.pending_user_message.take() {
-        append_user_message(
-            &mut state.messages,
-            &mut state.content_parts,
-            &mut state.first_user_message,
-            text,
-            timestamp,
-        );
+        append_user_message(state, text, timestamp);
     }
 }
 
-fn append_user_message(
-    messages: &mut Vec<Message>,
-    content_parts: &mut Vec<String>,
-    first_user_message: &mut Option<String>,
-    text: String,
-    timestamp: Option<String>,
-) {
-    if text.trim().is_empty() {
-        return;
+fn append_user_message(state: &mut ParseState, text: String, timestamp: Option<String>) {
+    if !text.trim().is_empty() && !is_system_content(text.trim_start()) {
+        push_user_message(state, text, timestamp);
     }
+}
 
-    let trimmed = text.trim_start();
-    if is_system_content(trimmed) {
-        return;
+fn push_user_message(state: &mut ParseState, text: String, timestamp: Option<String>) {
+    if state.first_user_message.is_none() {
+        state.first_user_message = Some(text.clone());
     }
-
-    if first_user_message.is_none() {
-        *first_user_message = Some(text.clone());
-    }
-
-    content_parts.push(text.clone());
-    messages.push(Message {
+    state.content_parts.push(text.clone());
+    state.messages.push(Message {
         timestamp,
         ..Message::user(text)
     });

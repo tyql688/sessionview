@@ -61,6 +61,45 @@ fn compaction_events_match_uncached_usage_in_the_transcript() {
 }
 
 #[test]
+#[ignore = "requires Qoder Desktop text prompts"]
+fn desktop_human_turns_survive_parsing_and_dialogue_extraction() {
+    let provider = QoderProvider::new().expect("Qoder home");
+    let mut checked = 0;
+    for session in provider.scan_all().expect("scan_all") {
+        let file = std::fs::File::open(&session.meta.source_path).expect("open transcript");
+        for line in BufReader::new(file).lines() {
+            let row: Value = serde_json::from_str(&line.expect("read record")).expect("JSONL");
+            if row["type"] != "user" || row["origin"]["kind"] != "human" {
+                continue;
+            }
+            let Some(text) = row["humanInput"]["text"]
+                .as_str()
+                .filter(|t| !t.trim().is_empty())
+            else {
+                continue;
+            };
+            // For text-only turns both fields contain the same verbatim prompt.
+            let content = &row["message"]["content"];
+            if content.as_str() != Some(text)
+                && !content.as_array().is_some_and(|blocks| matches!(blocks.as_slice(), [block] if block["type"] == "text" && block["text"] == text))
+            {
+                continue;
+            }
+            assert!(
+                session
+                    .messages
+                    .iter()
+                    .any(|m| m.role == MessageRole::User && m.content == text)
+            );
+            assert!(session.content_text.contains(text));
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no text-only human turns checked");
+    eprintln!("Qoder verbatim prompts checked: {checked}");
+}
+
+#[test]
 #[ignore = "requires Qoder calls with zeroed counters"]
 fn zeroed_desktop_calls_count_once_without_tokens() {
     let provider = QoderProvider::new().expect("Qoder home");

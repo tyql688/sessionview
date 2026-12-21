@@ -538,6 +538,21 @@ fn parse_rows(rows: &[serde_json::Value]) -> crate::provider::ParsedSession {
 }
 
 #[test]
+fn typed_prompt_preserves_system_like_text_but_compaction_is_not_a_turn() {
+    use serde_json::json;
+    let text = "What does sandbox_mode do in <environment_context>?";
+    let parsed = parse_rows(&[
+        json!({"type":"user", "origin":{"kind":"human"}, "message":{"content":text}}),
+        json!({"type":"user", "isCompactSummary":true, "message":{"content":"summary"}}),
+    ]);
+    assert_eq!(parsed.meta.title, text);
+    assert_eq!(parsed.messages[0].role, MessageRole::User);
+    assert_eq!(parsed.messages[0].content, text);
+    assert_eq!(parsed.messages[1].role, MessageRole::System);
+    assert_eq!(parsed.content_text, text);
+}
+
+#[test]
 fn desktop_routing_mode_keeps_compaction_tokens_without_pricing_an_unrelated_model() {
     use serde_json::json;
     let catalog = crate::pricing::parse_catalog(
