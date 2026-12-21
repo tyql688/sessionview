@@ -183,6 +183,15 @@ describe("MessageBubble", () => {
     expect(markdownMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["[reasoning_effort] max", "⚙", "max"],
+    ["[agents_killed]", "⏹", ""],
+  ])("renders the system event %s", (content, icon, detail) => {
+    const { container } = render(<MessageBubble message={message({ role: "system", content })} />);
+    expect(container.querySelector(".sys-icon")?.textContent).toBe(icon);
+    expect(container.querySelector(".sys-detail")?.textContent).toBe(detail);
+  });
+
   it("collapses Grok/Pi [Compaction] summaries like context_compacted", () => {
     const detail = "This session is being continued from a previous conversation. Summary: built the demo.";
     const { container } = render(

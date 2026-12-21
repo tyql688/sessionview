@@ -214,6 +214,8 @@ const SYSTEM_SUBTYPE_CONFIG: Record<
     labelKey: "system.permissionMode",
     cls: "sys-info",
   },
+  reasoning_effort: { icon: "\u2699", labelKey: "system.reasoningEffort", cls: "sys-info" },
+  agents_killed: { icon: "\u23F9", labelKey: "system.agentsStopped", cls: "sys-info" },
   informational: {
     icon: "\u2139",
     labelKey: "system.informational",

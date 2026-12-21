@@ -319,6 +319,8 @@
     "retry": "Retry",
     "deliverables": "Deliverables",
     "sessionReference": "Referenced sessions",
+    "reasoningEffort": "Reasoning effort",
+    "agentsStopped": "Agents stopped",
     "permissionMode": "Permission mode",
     "informational": "Info",
     "goal": "Goal",

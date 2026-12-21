@@ -319,6 +319,8 @@
     "retry": "重试",
     "deliverables": "交付文件",
     "sessionReference": "引用会话",
+    "reasoningEffort": "推理强度",
+    "agentsStopped": "子代理已停止",
     "permissionMode": "权限模式",
     "informational": "提示",
     "goal": "目标",
