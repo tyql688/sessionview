@@ -86,9 +86,15 @@ export const MERMAID_THEME_VARIABLES = {
 } as const;
 
 export function mountMermaidSvg(content: HTMLElement, svgMarkup: string): void {
-  const parsed = new DOMParser().parseFromString(svgMarkup, "image/svg+xml");
+  // WebKit serializes line breaks in Mermaid's XHTML labels as HTML void tags.
+  const xml = svgMarkup.replace(/<br\s*>/gi, "<br/>");
+  const parsed = new DOMParser().parseFromString(xml, "image/svg+xml");
   const parsedSvg = parsed.documentElement;
-  if (parsedSvg.namespaceURI !== "http://www.w3.org/2000/svg" || parsedSvg.tagName.toLowerCase() !== "svg") {
+  if (
+    parsed.querySelector("parsererror") ||
+    parsedSvg.namespaceURI !== "http://www.w3.org/2000/svg" ||
+    parsedSvg.tagName.toLowerCase() !== "svg"
+  ) {
     throw new Error("Mermaid did not return an SVG document");
   }
   const svg = document.importNode(parsedSvg, true);

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { i18next } from "@/i18n/index";
 import { clearMarkdownCache } from "@/lib/markdown";
 import { Markdown } from "@/features/session/timeline/Markdown";
+import { mountMermaidSvg } from "@/features/session/timeline/mermaidTheme";
 import { setTheme } from "@/stores/theme";
 
 const mermaidMock = vi.hoisted(() => ({
@@ -38,6 +39,17 @@ describe("Markdown", () => {
       value: { writeText: clipboardWrite },
     });
     await i18next.changeLanguage("en");
+  });
+
+  it("mounts WebKit line breaks inside Mermaid labels and rejects malformed XML", () => {
+    const host = document.createElement("div");
+    mountMermaidSvg(
+      host,
+      '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><p xmlns="http://www.w3.org/1999/xhtml">en.json<br>键<br/>zh.json</p></foreignObject></svg>',
+    );
+    expect(host.querySelectorAll("svg br")).toHaveLength(2);
+    expect(host.querySelector("p")?.textContent).toBe("en.json键zh.json");
+    expect(() => mountMermaidSvg(host, "<svg><text></svg>")).toThrow();
   });
 
   it("enhances mermaid diagrams with source copy, fullscreen, and pan-zoom controls", async () => {
