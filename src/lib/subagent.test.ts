@@ -29,10 +29,11 @@ function agentMessage(overrides: Partial<Message>): Message {
 }
 
 describe("resumesParentSession", () => {
-  it("targets only file-backed Claude and Qoder agents", () => {
+  it("targets file-backed Claude, CC-Mirror and Qoder agents", () => {
     const child = { id: "agent-abc", is_sidechain: true };
     expect(resumesParentSession({ ...child, provider: "qoder" })).toBe(true);
     expect(resumesParentSession({ ...child, provider: "claude" })).toBe(true);
+    expect(resumesParentSession({ ...child, provider: "cc-mirror" })).toBe(true);
     expect(resumesParentSession({ ...child, provider: "codex" })).toBe(false);
     expect(resumesParentSession({ ...child, provider: "qoder", is_sidechain: false })).toBe(false);
     expect(resumesParentSession({ ...child, provider: "qoder", id: "parent" })).toBe(false);

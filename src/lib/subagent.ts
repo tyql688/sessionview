@@ -2,7 +2,7 @@ import type { Message, SessionMeta, SessionRef, ToolMetadata, TreeNode } from "@
 
 export function resumesParentSession(session: Pick<TreeNode, "id" | "provider" | "is_sidechain">): boolean {
   return (
-    (session.provider === "claude" || session.provider === "qoder") &&
+    (session.provider === "claude" || session.provider === "cc-mirror" || session.provider === "qoder") &&
     session.is_sidechain === true &&
     session.id.startsWith("agent-")
   );

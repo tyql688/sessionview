@@ -36,8 +36,10 @@ fn resolve_resume_target(db: &Database, session_id: &str) -> anyhow::Result<Sess
     let mut session = load_session_meta(db, session_id)?;
     let mut visited = std::collections::HashSet::new();
     let provider = session.provider.clone();
-    while matches!(provider, Provider::Claude | Provider::Qoder)
-        && session.is_sidechain
+    while matches!(
+        provider,
+        Provider::Claude | Provider::CcMirror | Provider::Qoder
+    ) && session.is_sidechain
         && session.id.starts_with("agent-")
     {
         if !visited.insert(session.id.clone()) {
@@ -331,9 +333,13 @@ mod tests {
     fn agent_resume_targets_the_indexed_parent_and_its_project() {
         for (provider, command) in [
             (Provider::Claude, "claude --resume parent"),
+            (Provider::CcMirror, "example --resume parent"),
             (Provider::Qoder, "qoder --resume parent"),
         ] {
             let mut parent = synthetic_meta("parent", provider.clone(), "/tmp/root-project");
+            if provider == Provider::CcMirror {
+                parent.variant_name = Some("example".to_owned());
+            }
             if provider == Provider::Qoder {
                 parent.source_path = dirs::home_dir()
                     .unwrap()
@@ -342,6 +348,7 @@ mod tests {
                     .into_owned();
             }
             let mut child = synthetic_meta("agent-child", provider, "/tmp/child-project");
+            child.variant_name.clone_from(&parent.variant_name);
             child.is_sidechain = true;
             child.parent_id = Some(parent.id.clone());
             let (_dir, db) = db_with_sessions([parent, child]);
