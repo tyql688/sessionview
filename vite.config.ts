@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import babel from "@rolldown/plugin-babel";
 import tailwindcss from "@tailwindcss/vite";
 import react, { reactCompilerPreset } from "@vitejs/plugin-react";
@@ -24,9 +25,11 @@ export default defineConfig(({ command }) => ({
     __APP_VERSION__: JSON.stringify(packageJson.version),
   },
   resolve: {
-    alias: {
-      "@": path.resolve(import.meta.dirname, "./src"),
-    },
+    alias: [
+      { find: "@", replacement: path.resolve(import.meta.dirname, "./src") },
+      // Share the ESM lexer with Mermaid. Its Unicode ranges survive production minification.
+      { find: /^katex$/, replacement: fileURLToPath(import.meta.resolve("katex")) },
+    ],
   },
   // Lazy routes contain several large third-party modules. Scan all app
   // sources up front so discovering one later cannot invalidate in-flight

@@ -23,6 +23,13 @@ describe("markdownToHtml", () => {
     expect(html).not.toContain('href="javascript:');
   });
 
+  it("typesets multi-letter commands in display math", () => {
+    const html = markdownToHtml(String.raw`$$\frac{|E \cap Z|}{|E \cup Z|}$$`);
+    expect(html).toContain('class="mfrac"');
+    expect(html).toContain("∩");
+    expect(html).toContain("∪");
+  });
+
   it("returns cached html for repeated source text", () => {
     const first = markdownToHtml("plain **text**");
     const second = markdownToHtml("plain **text**");
