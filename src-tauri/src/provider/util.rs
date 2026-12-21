@@ -185,39 +185,42 @@ pub fn project_name_from_path(project_path: &str) -> String {
     }
 }
 
-fn replace_user_home_patterns(normalized: &str) -> String {
-    let mut value = normalized.to_string();
-
-    while let Some(colon_start) = value.find(":/Users/") {
-        let Some(drive_start) = colon_start.checked_sub(1) else {
-            break;
-        };
-        let Some(drive) = value[drive_start..colon_start].chars().next() else {
-            break;
-        };
-        if !drive.is_ascii_alphabetic() {
-            break;
+/// Redact embedded home paths while preserving surrounding code and escaping.
+pub(crate) fn redact_home_paths(value: &mut String) {
+    for prefix in ["/Users/", "/home/", r"\\Users\\", r"\Users\"] {
+        let mut pos = 0;
+        while let Some(offset) = value[pos..].find(prefix) {
+            let start = pos + offset;
+            let rest = start + prefix.len();
+            let has_drive = !prefix.starts_with("/home/")
+                && start >= 2
+                && value.as_bytes()[start - 1] == b':'
+                && value.as_bytes()[start - 2].is_ascii_alphabetic()
+                && (start == 2 || !value.as_bytes()[start - 3].is_ascii_alphanumeric());
+            // A Windows profile name can contain spaces. Stop at the
+            // separator or enclosing quote, including in serialized tool JSON.
+            let windows = has_drive
+                || prefix.starts_with('\\')
+                || value[..start]
+                    .rsplit_once("/mnt/")
+                    .is_some_and(|(_, drive)| {
+                        drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic()
+                    });
+            let end = value[rest..]
+                .find(|c: char| {
+                    matches!(c, '/' | '\\' | '"' | '\'' | '`' | '<' | '>')
+                        || (c.is_whitespace() && !(windows && c == ' '))
+                })
+                .map_or(value.len(), |len| rest + len);
+            if end == rest {
+                pos = rest;
+                continue;
+            }
+            let from = if has_drive { start - 2 } else { start };
+            value.replace_range(from..end, "~");
+            pos = from + 1;
         }
-        let rest_start = colon_start + ":/Users/".len();
-        let rest = &value[rest_start..];
-        let user_len = rest
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        value.replace_range(drive_start..rest_start + user_len, "~");
     }
-
-    for prefix in ["/Users/", "/home/"] {
-        while let Some(start) = value.find(prefix) {
-            let rest_start = start + prefix.len();
-            let rest = &value[rest_start..];
-            let user_len = rest
-                .find(|c: char| c == '/' || c.is_whitespace())
-                .unwrap_or(rest.len());
-            value.replace_range(start..rest_start + user_len, "~");
-        }
-    }
-
-    value
 }
 
 /// Replace a local home directory prefix with `~` for display/privacy.
@@ -229,7 +232,7 @@ pub fn shorten_home_path(path: &str) -> String {
         return path.to_string();
     }
 
-    let normalized = path.replace('\\', "/");
+    let mut normalized = path.replace('\\', "/");
     if let Some(home) = dirs::home_dir() {
         let home = home.to_string_lossy().replace('\\', "/");
         if normalized == home {
@@ -240,7 +243,8 @@ pub fn shorten_home_path(path: &str) -> String {
         }
     }
 
-    replace_user_home_patterns(&normalized)
+    redact_home_paths(&mut normalized);
+    normalized
 }
 
 pub fn parse_rfc3339_timestamp(timestamp: Option<&str>) -> i64 {
@@ -405,6 +409,20 @@ mod tests {
         // Path::new("/").file_name() returns None, so falls through to project_path.to_string()
         let result = project_name_from_path("/");
         assert_eq!(result, "/");
+    }
+
+    #[test]
+    fn redact_home_paths_preserves_documentation_placeholders_and_delimiters() {
+        let mut text = "HOME=/mnt/c/Users/<you> path:/Users/example/src \"/home/dev\"".to_owned();
+        redact_home_paths(&mut text);
+        assert_eq!(text, "HOME=/mnt/c/Users/<you> path:~/src \"~\"");
+    }
+
+    #[test]
+    fn redact_windows_profiles_with_spaces_in_text_and_escaped_tool_inputs() {
+        let mut text = r#"Read "C:\Users\Sample User\work" {"path":"D:\\Users\\示例 用户\\work"} E:/Users/First Last/src"#.to_string();
+        redact_home_paths(&mut text);
+        assert_eq!(text, r#"Read "~\work" {"path":"~\\work"} ~/src"#);
     }
 
     #[test]

@@ -1,25 +1,13 @@
 mod format;
-pub mod json;
+mod json;
 pub mod markdown;
 
-use std::path::Path;
-
 use crate::models::SessionDetail;
-use crate::provider::util::shorten_home_path;
 
-/// Replace home-directory paths with `~` for privacy in exports.
-///
-/// Keep this as a compatibility wrapper so all Rust display/privacy path
-/// handling still goes through `provider_utils::shorten_home_path`.
-pub(crate) fn redact_home_path(content: &str) -> String {
-    shorten_home_path(content)
-}
-
-pub fn export(detail: &SessionDetail, format: &str, output_path: &str) -> anyhow::Result<()> {
-    let path = Path::new(output_path);
+pub(crate) fn render(detail: &SessionDetail, format: &str) -> anyhow::Result<String> {
     match format {
-        "json" => json::export_json(detail, path),
-        "markdown" | "md" => markdown::export_markdown(detail, path),
+        "json" => json::render(detail),
+        "markdown" | "md" => Ok(markdown::render(detail)),
         _ => anyhow::bail!("unsupported export format: {format}"),
     }
 }

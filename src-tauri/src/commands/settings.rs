@@ -279,8 +279,8 @@ pub async fn export_session(
 ) -> CommandResult<()> {
     super::blocking(move || -> anyhow::Result<()> {
         let detail = load_detail(&session_id, &state.db)?;
-        exporter::export(&detail, &format, &output_path)?;
-        Ok(())
+        let content = exporter::render(&detail, &format)?;
+        std::fs::write(output_path, content).context("failed to write export")
     })
     .await
 }
@@ -332,7 +332,7 @@ pub(crate) fn write_sessions_zip<W: std::io::Write + std::io::Seek>(
             id_suffix,
             ext
         );
-        let content = render_session_export(&detail, format)?;
+        let content = exporter::render(&detail, format)?;
         zip.start_file(&filename, options)
             .context("failed to write zip entry")?;
         zip.write_all(content.as_bytes())
@@ -347,18 +347,6 @@ pub(crate) fn export_extension(format: &str) -> anyhow::Result<&'static str> {
     match format {
         "json" => Ok("json"),
         "markdown" | "md" => Ok("md"),
-        _ => anyhow::bail!("unsupported export format: {format}"),
-    }
-}
-
-/// Render one session to its export representation.
-pub(crate) fn render_session_export(
-    detail: &crate::models::SessionDetail,
-    format: &str,
-) -> anyhow::Result<String> {
-    match format {
-        "json" => serde_json::to_string_pretty(detail).context("failed to serialize session"),
-        "markdown" | "md" => Ok(crate::exporter::markdown::render(detail)),
         _ => anyhow::bail!("unsupported export format: {format}"),
     }
 }

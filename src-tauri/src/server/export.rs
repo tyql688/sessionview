@@ -9,9 +9,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use crate::commands::{
-    export_extension, load_detail, render_session_export, sanitize_filename, write_sessions_zip,
-};
+use crate::commands::{export_extension, load_detail, sanitize_filename, write_sessions_zip};
 
 use super::ServerCtx;
 
@@ -37,7 +35,7 @@ pub async fn export_session_download(
         tokio::task::spawn_blocking(move || -> anyhow::Result<(String, &'static str, String)> {
             let detail = load_detail(&session_id, &state.db)?;
             let ext = export_extension(&query.format)?;
-            let content = render_session_export(&detail, &query.format)?;
+            let content = crate::exporter::render(&detail, &query.format)?;
             let filename = format!("{}.{}", sanitize_filename(&detail.meta.title), ext);
             let content_type = match ext {
                 "json" => "application/json; charset=utf-8",

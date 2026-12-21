@@ -1,10 +1,6 @@
-use std::fs;
-use std::path::Path;
-
-use anyhow::Context;
-
 use super::format::{fmt_tokens, format_epoch};
 use crate::models::{Message, MessageRole, SessionDetail, TokenTotals, dedup_usage_messages};
+use crate::provider::util::redact_home_paths;
 
 fn role_label(role: &MessageRole) -> &'static str {
     match role {
@@ -98,13 +94,8 @@ pub fn render(detail: &SessionDetail) -> String {
         out.push_str("\n\n---\n\n");
     }
 
+    redact_home_paths(&mut out);
     out
-}
-
-pub fn export_markdown(detail: &SessionDetail, output_path: &Path) -> anyhow::Result<()> {
-    let out = super::redact_home_path(&render(detail));
-    fs::write(output_path, out).context("failed to write file")?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -157,6 +148,26 @@ mod tests {
             messages,
             parse_warning_count: 0,
         }
+    }
+
+    #[test]
+    fn exports_keep_code_and_math_escapes_and_use_session_usage_once() {
+        let mut meta = synthetic_meta();
+        meta.provider = Provider::Qoder;
+        meta.input_tokens = 90;
+        meta.output_tokens = 10;
+        let text = "Read \"/Users/example\"\n$$\\frac{1}{2}$$\nC:\\Users\\example\\file";
+        let expected = "Read \"~\"\n$$\\frac{1}{2}$$\n~\\file";
+        let detail = detail(meta, vec![Message::assistant(text)]);
+        let markdown = crate::exporter::render(&detail, "markdown").unwrap();
+        assert!(markdown.contains(expected));
+        assert_eq!(markdown.matches("| 90 | 10 | 0 | 0 | 100 |").count(), 1);
+        let json = crate::exporter::render(&detail, "json").unwrap();
+        let decoded: SessionDetail = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.messages[0].content, expected);
+        assert_eq!(decoded.meta.project_path, "~/proj");
+        assert_eq!(decoded.meta.input_tokens, 90);
+        assert_eq!(detail.messages[0].content, text);
     }
 
     #[test]
