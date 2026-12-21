@@ -36,6 +36,10 @@ impl ProviderDescriptor for Descriptor {
     fn cli_command(&self) -> &'static str {
         "agy"
     }
+
+    fn parser_revision(&self) -> Option<&'static str> {
+        Some("1")
+    }
 }
 
 pub struct AntigravityProvider {
@@ -86,9 +90,16 @@ impl SessionProvider for AntigravityProvider {
             }
         }
 
+        let workspaces = parser::WorkspaceIndex::load(
+            &self
+                .home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("history.jsonl"),
+        );
         let mut sessions: Vec<ParsedSession> = all_files
             .par_iter()
-            .filter_map(|p| parser::parse_session_file(p))
+            .filter_map(|p| parser::parse_with_workspaces(p, &workspaces))
             .collect();
 
         // Walk the explicit parent → children links the parser extracted from

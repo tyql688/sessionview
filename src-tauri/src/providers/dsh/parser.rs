@@ -2474,6 +2474,7 @@ mod tests {
                 (
                     s.meta.source_path.clone(),
                     crate::provider::SourceState {
+                        session_ids: Vec::new(),
                         size: s.meta.file_size_bytes,
                         mtime: s.source_mtime,
                         title: None,

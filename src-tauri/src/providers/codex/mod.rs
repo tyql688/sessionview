@@ -445,6 +445,7 @@ mod tests {
         let mtime = crate::provider::system_time_to_epoch_seconds(metadata.modified().unwrap())
             .expect("mtime after epoch");
         let fresh_state = |title: Option<&str>| SourceState {
+            session_ids: Vec::new(),
             size: metadata.len(),
             mtime,
             title: title.map(str::to_string),

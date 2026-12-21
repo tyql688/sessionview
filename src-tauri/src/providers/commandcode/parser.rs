@@ -65,6 +65,7 @@ pub(crate) fn source_state(path: &Path) -> Option<SourceState> {
         .unwrap_or(0);
 
     Some(SourceState {
+        session_ids: Vec::new(),
         size: transcript.len() + sidecar_size,
         mtime: transcript_mtime.max(sidecar_mtime),
         title: None,

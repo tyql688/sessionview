@@ -14,7 +14,7 @@ mod steps;
 mod workspace;
 
 use steps::AntigravityScanAccum;
-use workspace::{find_workspace_by_display_content, load_history_workspaces};
+pub(super) use workspace::WorkspaceIndex;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Step {
@@ -36,6 +36,20 @@ pub struct ToolCall {
 }
 
 pub fn parse_session_file(path: &Path) -> Option<ParsedSession> {
+    let index = path
+        .ancestors()
+        .nth(4)
+        .filter(|brain| brain.file_name().is_some_and(|name| name == "brain"))
+        .and_then(Path::parent)
+        .map(|root| WorkspaceIndex::load(&root.join("history.jsonl")))
+        .unwrap_or_default();
+    parse_with_workspaces(path, &index)
+}
+
+pub(super) fn parse_with_workspaces(
+    path: &Path,
+    workspaces: &WorkspaceIndex,
+) -> Option<ParsedSession> {
     let conversation_id = path
         .parent() // logs/
         .and_then(|p| p.parent()) // .system_generated/
@@ -54,33 +68,14 @@ pub fn parse_session_file(path: &Path) -> Option<ParsedSession> {
         return None;
     }
 
-    let history_workspaces = load_history_workspaces();
-    let mut project_path = history_workspaces
-        .get(&conversation_id)
-        .cloned()
-        .or_else(|| {
-            accum
-                .first_user_msg
-                .as_ref()
-                .and_then(|msg| find_workspace_by_display_content(msg))
-        })
-        .or_else(|| accum.invoke_workspace.clone())
+    let project_path = workspaces
+        .resolve(
+            &conversation_id,
+            accum.first_user_msg.as_deref(),
+            accum.invoke_workspace.as_deref(),
+            &accum.candidate_paths,
+        )
         .unwrap_or_default();
-
-    if project_path.is_empty() {
-        let known_workspaces: Vec<String> = history_workspaces.values().cloned().collect();
-        for p in &accum.candidate_paths {
-            for ws in &known_workspaces {
-                if p.starts_with(ws) {
-                    project_path = ws.clone();
-                    break;
-                }
-            }
-            if !project_path.is_empty() {
-                break;
-            }
-        }
-    }
 
     let project_name = if project_path.is_empty() {
         "Unknown Project".to_string()

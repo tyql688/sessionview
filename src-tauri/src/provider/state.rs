@@ -27,6 +27,9 @@ pub struct SourceState {
     pub size: u64,
     pub mtime: i64,
     pub title: Option<String>,
+    /// Indexed identities backed by this source, including inline children.
+    /// An unchanged source retains ownership of these ids during multi-home scans.
+    pub session_ids: Vec<String>,
 }
 
 /// Returned by `SessionProvider::scan_all`. `parsed` carries the

@@ -31,6 +31,9 @@ impl crate::provider::ProviderDescriptor for Descriptor {
     fn cli_command(&self) -> &'static str {
         "opencode"
     }
+    fn parser_revision(&self) -> Option<&'static str> {
+        Some("1")
+    }
 }
 
 pub struct OpenCodeProvider {
@@ -112,6 +115,7 @@ fn file_state(path: &Path) -> Result<SourceState, ProviderError> {
             })
         })?;
     Ok(SourceState {
+        session_ids: Vec::new(),
         size: metadata.len(),
         mtime,
         title: None,
@@ -124,6 +128,7 @@ fn opencode_db_state(db_path: &Path) -> Result<SourceState, ProviderError> {
     let wal_state = match file_state(&wal_path) {
         // Opening SQLite can touch an empty WAL without changing visible data.
         Ok(state) if state.size == 0 => SourceState {
+            session_ids: Vec::new(),
             size: 0,
             mtime: 0,
             title: None,
@@ -131,6 +136,7 @@ fn opencode_db_state(db_path: &Path) -> Result<SourceState, ProviderError> {
         Ok(state) => state,
         Err(ProviderError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             SourceState {
+                session_ids: Vec::new(),
                 size: 0,
                 mtime: 0,
                 title: None,
@@ -140,6 +146,7 @@ fn opencode_db_state(db_path: &Path) -> Result<SourceState, ProviderError> {
     };
 
     Ok(SourceState {
+        session_ids: Vec::new(),
         size: db_state.size.saturating_add(wal_state.size),
         mtime: db_state.mtime.max(wal_state.mtime),
         title: None,
@@ -460,7 +467,8 @@ impl SessionProvider for OpenCodeProvider {
         let source_path = self.db_path.to_string_lossy().to_string();
         let current = self.db_state()?;
         if let Some(previous) = known.get(&source_path)
-            && *previous == current
+            && previous.size == current.size
+            && previous.mtime == current.mtime
         {
             return Ok(ScanOutcome {
                 parsed: Vec::new(),

@@ -87,6 +87,7 @@ fn check_accounting_fixture(compressed: bool) {
             (
                 session.meta.source_path.clone(),
                 SourceState {
+                    session_ids: vec![session.meta.id.clone()],
                     size: session.meta.file_size_bytes,
                     mtime: session.source_mtime,
                     title: Some(session.meta.title.clone()),

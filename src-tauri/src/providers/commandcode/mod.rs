@@ -410,6 +410,7 @@ mod tests {
         let known = HashMap::from([(
             source_path.clone(),
             SourceState {
+                session_ids: Vec::new(),
                 size: root_session.meta.file_size_bytes,
                 mtime: root_session.source_mtime,
                 title: None,

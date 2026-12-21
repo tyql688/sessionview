@@ -168,6 +168,7 @@ impl McodeProvider {
         }
 
         Ok(SourceState {
+            session_ids: Vec::new(),
             size,
             mtime: i64::try_from(hash & (i64::MAX as u64))
                 .unwrap_or(i64::MAX)

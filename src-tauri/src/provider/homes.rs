@@ -49,9 +49,10 @@ pub(crate) fn all_homes() -> Vec<PathBuf> {
 /// for file reads, so both are skipped with a warning. A home that does not
 /// exist yet is kept (a mount may appear later) but reported.
 fn parse_extra_homes(value: &OsStr, home: Option<&Path>) -> Vec<PathBuf> {
+    let home = home.map(|path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     let mut homes: Vec<PathBuf> = Vec::new();
     for entry in std::env::split_paths(value) {
-        if entry.as_os_str().is_empty() || home == Some(entry.as_path()) || homes.contains(&entry) {
+        if entry.as_os_str().is_empty() {
             continue;
         }
         if !entry.is_absolute() || entry.parent().is_none() {
@@ -59,6 +60,14 @@ fn parse_extra_homes(value: &OsStr, home: Option<&Path>) -> Vec<PathBuf> {
                 "ignoring {EXTRA_HOMES_ENV} entry '{}': a home must be an absolute path below the filesystem root",
                 entry.display()
             );
+            continue;
+        }
+        let entry = entry.canonicalize().unwrap_or(entry);
+        if entry.parent().is_none() {
+            log::warn!("ignoring {EXTRA_HOMES_ENV} entry resolving to the filesystem root");
+            continue;
+        }
+        if home.as_ref() == Some(&entry) || homes.contains(&entry) {
             continue;
         }
         if !entry.is_dir() {
@@ -110,9 +119,9 @@ where
 /// - Scans concatenate in instance order. The index holds one row per
 ///   session id, so an id surfaced twice in one pass (overlapping trees, a
 ///   history copied between homes) keeps its first occurrence and the rest
-///   are skipped with a warning. Copies only collide when they parse in the
-///   same pass: an incremental pass that re-parses just the later copy still
-///   upserts it.
+///   are skipped with a warning. Unchanged sources reserve their indexed
+///   identities in the same order, keeping ownership stable across scans
+///   and process restarts.
 /// - A scan error from the primary instance fails the scan as it would in a
 ///   single-home process. An extra home's error is logged and that home is
 ///   skipped for the pass, so an unreadable mount cannot stall the rest; its
@@ -139,48 +148,6 @@ impl MultiHome {
         }
         best.map_or(self.instances[0].as_ref(), |(_, instance)| instance)
     }
-
-    /// Run `scan` on every instance, isolating extra homes' errors.
-    fn scan_each<T>(
-        &self,
-        scan: impl Fn(&dyn SessionProvider) -> Result<T, ProviderError>,
-    ) -> Result<Vec<T>, ProviderError> {
-        let mut outcomes = Vec::new();
-        for (index, instance) in self.instances.iter().enumerate() {
-            match scan(instance.as_ref()) {
-                Ok(outcome) => outcomes.push(outcome),
-                Err(error) if index > 0 => log::warn!(
-                    "skipping an extra home for {} this pass ({:?}): {error}",
-                    self.provider().key(),
-                    instance.source_roots()
-                ),
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(outcomes)
-    }
-
-    fn keep_first_per_id(&self, sessions: Vec<ParsedSession>) -> Vec<ParsedSession> {
-        let mut seen: HashMap<String, String> = HashMap::new();
-        sessions
-            .into_iter()
-            .filter(|session| match seen.get(&session.meta.id) {
-                Some(kept) => {
-                    log::warn!(
-                        "{} session '{}' found in both '{kept}' and '{}'; indexing the first",
-                        self.provider().key(),
-                        session.meta.id,
-                        session.meta.source_path
-                    );
-                    false
-                }
-                None => {
-                    seen.insert(session.meta.id.clone(), session.meta.source_path.clone());
-                    true
-                }
-            })
-            .collect()
-    }
 }
 
 impl SessionProvider for MultiHome {
@@ -203,8 +170,7 @@ impl SessionProvider for MultiHome {
     }
 
     fn scan_all(&self) -> Result<Vec<ParsedSession>, ProviderError> {
-        let parsed = self.scan_each(|instance| instance.scan_all())?;
-        Ok(self.keep_first_per_id(parsed.into_iter().flatten().collect()))
+        Ok(self.scan_incremental(&HashMap::new())?.parsed)
     }
 
     fn scan_incremental(
@@ -214,16 +180,64 @@ impl SessionProvider for MultiHome {
         let mut parsed = Vec::new();
         let mut unchanged_source_paths = Vec::new();
         let mut seen_unchanged = HashSet::new();
-        for outcome in self.scan_each(|instance| instance.scan_incremental(known))? {
-            parsed.extend(outcome.parsed);
+        let mut owners = HashMap::new();
+        let mut failed_roots = Vec::new();
+        for (index, instance) in self.instances.iter().enumerate() {
+            let outcome = match instance.scan_incremental(known) {
+                Ok(outcome) => outcome,
+                Err(error) if index > 0 => {
+                    failed_roots.extend(instance.source_roots());
+                    log::warn!(
+                        "skipping an extra home for {} this pass ({:?}): {error}",
+                        self.provider().key(),
+                        instance.source_roots()
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for path in outcome.unchanged_source_paths {
+                if let Some(state) = known.get(&path) {
+                    for id in &state.session_ids {
+                        owners.entry(id.clone()).or_insert_with(|| path.clone());
+                    }
+                }
                 if seen_unchanged.insert(path.clone()) {
                     unchanged_source_paths.push(path);
                 }
             }
+            for session in outcome.parsed {
+                match owners.entry(session.meta.id.clone()) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(session.meta.source_path.clone());
+                        parsed.push(session);
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        log::warn!(
+                            "{} session '{}' found in both '{}' and '{}'; indexing the first",
+                            self.provider().key(),
+                            session.meta.id,
+                            entry.get(),
+                            session.meta.source_path
+                        );
+                    }
+                }
+            }
+        }
+        // A shared database may also contain IDs previously claimed by a different home.
+        // Reconsider those hidden copies when their indexed owner loses the session.
+        if !unchanged_source_paths.is_empty()
+            && known.iter().any(|(path, state)| {
+                state.session_ids.iter().any(|id| !owners.contains_key(id))
+                    && !failed_roots
+                        .iter()
+                        .any(|root| Path::new(path).starts_with(root))
+            })
+        {
+            return self.scan_incremental(&HashMap::new());
         }
         Ok(ScanOutcome {
-            parsed: self.keep_first_per_id(parsed),
+            parsed,
             unchanged_source_paths,
         })
     }
@@ -260,6 +274,24 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parse_extra_homes(&joined, Some(&real)), vec![a, b]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_extra_homes_resolves_aliases_and_rejects_a_root_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let alias = temp.path().join("alias");
+        let root_alias = temp.path().join("root-alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        std::os::unix::fs::symlink("/", &root_alias).unwrap();
+        let paths = std::env::join_paths([&home, &alias, &root_alias]).unwrap();
+        assert_eq!(
+            parse_extra_homes(&paths, None),
+            vec![home.canonicalize().unwrap()]
+        );
+        assert!(parse_extra_homes(&paths, Some(&home)).is_empty());
     }
 
     /// Records which instance served a load.
@@ -442,6 +474,7 @@ mod tests {
                 (
                     session.meta.source_path.clone(),
                     SourceState {
+                        session_ids: Vec::new(),
                         size: session.meta.file_size_bytes,
                         mtime: session.source_mtime,
                         title: Some(session.meta.title.clone()),
@@ -481,6 +514,90 @@ mod tests {
                 parsed[0].meta.source_path,
                 primary_log.to_string_lossy().as_ref()
             );
+        }
+    }
+
+    #[test]
+    fn unchanged_shared_database_takes_over_a_retired_session() {
+        use crate::providers::opencode::OpenCodeProvider;
+        use rusqlite::Connection;
+
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("primary.db");
+        let extra = temp.path().join("extra.db");
+        for (path, ids) in [
+            (&primary, &["shared"][..]),
+            (&extra, &["shared", "extra"][..]),
+        ] {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("
+                CREATE TABLE session(id TEXT, title TEXT, directory TEXT, time_created INT, time_updated INT, parent_id TEXT, project_id TEXT);
+                CREATE TABLE project(id TEXT, worktree TEXT, name TEXT);
+                CREATE TABLE message(id TEXT, session_id TEXT, time_created INT, data TEXT);
+                CREATE TABLE part(message_id TEXT, session_id TEXT, time_created INT, data TEXT);
+            ").unwrap();
+            for id in ids {
+                db.execute("INSERT INTO session VALUES (?1, ?1, '/tmp/project', 1000, 2000, NULL, 'sample')", [id]).unwrap();
+            }
+        }
+        let runtime = MultiHome {
+            instances: [&primary, &extra]
+                .map(|path| {
+                    Box::new(OpenCodeProvider::with_db_path(path.clone()))
+                        as Box<dyn SessionProvider>
+                })
+                .into(),
+        };
+        let db = crate::db::Database::open(&temp.path().join("index")).unwrap();
+        let sync = || {
+            let known = db.source_states_for_provider("opencode").unwrap();
+            let scan = runtime.scan_incremental(&known).unwrap();
+            db.sync_provider_snapshot(
+                &Provider::OpenCode,
+                &scan.parsed,
+                false,
+                &scan.unchanged_source_paths,
+            )
+            .unwrap();
+        };
+        sync();
+        assert_eq!(
+            db.get_session("shared").unwrap().unwrap().source_path,
+            primary.to_string_lossy()
+        );
+        std::fs::rename(&primary, primary.with_extension("moved")).unwrap();
+        sync();
+        for id in ["shared", "extra"] {
+            assert_eq!(
+                db.get_session(id).unwrap().unwrap().source_path,
+                extra.to_string_lossy()
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_scans_keep_the_same_owner_after_restart() {
+        let primary = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let index = tempfile::tempdir().unwrap();
+        let primary_log = write_dsh_session(primary.path(), "s-same", "primary copy");
+        write_dsh_session(extra.path(), "s-same", "extra copy");
+        let db = crate::db::Database::open(index.path()).unwrap();
+
+        for _ in 0..3 {
+            let runtime = dsh_runtime(primary.path(), extra.path());
+            let known = db.source_states_for_provider("dsh").unwrap();
+            let outcome = runtime.scan_incremental(&known).unwrap();
+            db.sync_provider_snapshot(
+                &Provider::Dsh,
+                &outcome.parsed,
+                false,
+                &outcome.unchanged_source_paths,
+            )
+            .unwrap();
+            let stored = db.get_session("s-same").unwrap().unwrap();
+            assert_eq!(stored.source_path, primary_log.to_string_lossy());
+            assert_eq!(stored.title, "primary copy");
         }
     }
 }

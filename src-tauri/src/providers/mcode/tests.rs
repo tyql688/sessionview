@@ -82,6 +82,7 @@ fn known_state(parsed: &ParsedSession) -> HashMap<String, SourceState> {
     HashMap::from([(
         parsed.meta.source_path.clone(),
         SourceState {
+            session_ids: Vec::new(),
             size: parsed.meta.file_size_bytes,
             mtime: parsed.source_mtime,
             title: Some(parsed.meta.title.clone()),

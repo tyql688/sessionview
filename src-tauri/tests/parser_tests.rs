@@ -906,6 +906,31 @@ fn kimi_parse_session_tail_returns_only_last_n_messages() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn antigravity_uses_the_indexed_homes_workspace_history() {
+    let home = TempDir::new().unwrap();
+    let root = home.path().join(".gemini").join("antigravity-cli");
+    let logs = root
+        .join("brain")
+        .join("extra-home-session")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        root.join("history.jsonl"),
+        r#"{"conversationId":"extra-home-session","workspace":"/projects/extra","display":"review"}
+"#,
+    )
+    .unwrap();
+    fs::write(logs.join("transcript.jsonl"), r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-05-20T04:23:57Z","content":"review"}
+"#).unwrap();
+    let parsed = AntigravityProvider::with_home(home.path().to_path_buf())
+        .scan_all()
+        .unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].meta.project_path, "/projects/extra");
+}
+
+#[test]
 fn test_antigravity_model_extraction() {
     let tmp = TempDir::new().unwrap();
     let conv_dir = tmp.path().join("conv-123");
@@ -1482,9 +1507,10 @@ fn opencode_incremental_scan_skips_unchanged_database() {
     let known = std::collections::HashMap::from([(
         db_path.to_string_lossy().to_string(),
         SourceState {
+            session_ids: vec![sessions[0].meta.id.clone()],
             size: sessions[0].meta.file_size_bytes,
             mtime: sessions[0].source_mtime,
-            title: None,
+            title: Some(sessions[0].meta.title.clone()),
         },
     )]);
 
@@ -1508,6 +1534,7 @@ fn opencode_incremental_scan_ignores_empty_wal_mtime() {
     let known = std::collections::HashMap::from([(
         db_path.to_string_lossy().to_string(),
         SourceState {
+            session_ids: Vec::new(),
             size: sessions[0].meta.file_size_bytes,
             mtime: sessions[0].source_mtime,
             title: None,
@@ -1537,6 +1564,7 @@ fn opencode_incremental_scan_reparses_changed_database() {
     let known = std::collections::HashMap::from([(
         db_path.to_string_lossy().to_string(),
         SourceState {
+            session_ids: Vec::new(),
             size: sessions[0].meta.file_size_bytes,
             mtime: sessions[0].source_mtime,
             title: None,
@@ -1627,6 +1655,7 @@ fn opencode_incremental_scan_detects_wal_only_append() {
     let known = std::collections::HashMap::from([(
         db_path.to_string_lossy().to_string(),
         SourceState {
+            session_ids: Vec::new(),
             size: baseline[0].meta.file_size_bytes,
             mtime: baseline[0].source_mtime,
             title: None,
@@ -2181,6 +2210,7 @@ fn grok_scan_incremental_short_circuits_unchanged_and_reparses_on_title_change()
     let provider = grok_fixture_provider();
 
     let fresh_state_of = |session: &sessionview_lib::provider::ParsedSession| SourceState {
+        session_ids: Vec::new(),
         size: session.meta.file_size_bytes,
         mtime: session.source_mtime,
         title: Some(session.meta.title.clone()),
@@ -2791,6 +2821,7 @@ fn dsh_provider_scans_fake_home_end_to_end() {
             (
                 session.meta.source_path.clone(),
                 SourceState {
+                    session_ids: Vec::new(),
                     size: session.meta.file_size_bytes,
                     mtime: session.source_mtime,
                     title: None,

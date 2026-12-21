@@ -238,6 +238,7 @@ pub(crate) fn source_state(path: &Path, store_path: &Path) -> Option<SourceState
     fingerprint_file(&mut hash, &mut size, b"store-wal", &wal_path, false, false)?;
 
     Some(SourceState {
+        session_ids: Vec::new(),
         size,
         mtime: i64::try_from(hash & (i64::MAX as u64))
             .unwrap_or(i64::MAX)

@@ -17,24 +17,19 @@ fn read_image_canonical_allowed(canonical: &Path, homes: &[PathBuf]) -> bool {
 }
 
 /// Whether `canonical` lies under the user's profile directory.
-#[cfg(windows)]
 fn canonical_under_home(canonical: &Path, home: &Path) -> bool {
-    if canonical.starts_with(home) {
-        return true;
+    let resolved = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    if resolved.parent().is_none() {
+        return false;
     }
-    if let Ok(home_canon) = home.canonicalize()
-        && canonical.starts_with(&home_canon)
+    #[cfg(windows)]
     {
-        return true;
+        crate::services::path_norm::norm_starts_with(canonical, &resolved)
     }
-    // Last resort: normalized comparison (strips Windows verbatim `\\?\`,
-    // folds case). Covers prefix-form disagreements between paths.
-    crate::services::path_norm::norm_starts_with(canonical, home)
-}
-
-#[cfg(not(windows))]
-fn canonical_under_home(canonical: &Path, home: &Path) -> bool {
-    canonical.starts_with(home)
+    #[cfg(not(windows))]
+    {
+        canonical.starts_with(resolved)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -258,7 +253,7 @@ fn open_in_folder_sync(path: &str) -> CommandResult<()> {
         .with_context(|| format!("failed to resolve path '{path}'"))?;
     let home_ok = homes::all_homes()
         .iter()
-        .any(|home| canonical.starts_with(home));
+        .any(|home| canonical_under_home(&canonical, home));
     if !home_ok {
         return Err(anyhow!("path not allowed: {path}").into());
     }
@@ -294,6 +289,28 @@ mod tests {
         MAX_IMAGE_BYTES, read_image_canonical_allowed, read_image_within,
         read_tool_result_canonical_allowed, under_claude_trees,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn home_allowlist_resolves_a_symlink_without_allowing_a_root_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let file = home.join("image.png");
+        std::fs::write(&file, png_bytes()).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        assert!(super::canonical_under_home(
+            &file.canonicalize().unwrap(),
+            &alias
+        ));
+        let root_alias = temp.path().join("root-alias");
+        std::os::unix::fs::symlink("/", &root_alias).unwrap();
+        assert!(!super::canonical_under_home(
+            &file.canonicalize().unwrap(),
+            &root_alias
+        ));
+    }
 
     #[test]
     fn every_indexed_home_is_allowlisted() {

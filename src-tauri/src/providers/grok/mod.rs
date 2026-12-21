@@ -250,6 +250,7 @@ mod tests {
         known.insert(
             first[0].meta.source_path.clone(),
             SourceState {
+                session_ids: Vec::new(),
                 size: first[0].meta.file_size_bytes,
                 mtime: first[0].source_mtime,
                 title: Some(first[0].meta.title.clone()),

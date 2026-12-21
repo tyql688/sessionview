@@ -125,7 +125,7 @@ impl Database {
         let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT source_path, file_size_bytes, source_mtime,
-                    CASE WHEN title_custom = 1 THEN NULL ELSE title END
+                    CASE WHEN title_custom = 1 THEN NULL ELSE title END, id
                FROM sessions
               WHERE provider = ?1 AND source_path != ''
               ORDER BY is_sidechain ASC",
@@ -141,17 +141,20 @@ impl Database {
                     size: size.max(0) as u64,
                     mtime,
                     title,
+                    session_ids: vec![row.get(4)?],
                 },
             ))
         })?;
         let mut out = std::collections::HashMap::new();
         for row in rows {
             let (path, state) = row?;
-            // Multiple session IDs can share one source_path (e.g. parent +
-            // subagent rows backed by the same JSONL). Any of them suffices
-            // to mark the file "alive"; parent rows sort first (is_sidechain
-            // ASC) so their title is the one kept for comparison.
-            out.entry(path).or_insert(state);
+            // Keep every identity for source ownership. Parent rows sort
+            // first so their title is the one kept for freshness comparison.
+            out.entry(path)
+                .and_modify(|existing: &mut crate::provider::SourceState| {
+                    existing.session_ids.extend(state.session_ids.clone());
+                })
+                .or_insert(state);
         }
         Ok(out)
     }
@@ -215,6 +218,33 @@ mod tests {
             usage_events: Vec::new(),
             source_mtime: 0,
         }
+    }
+
+    #[test]
+    fn source_snapshot_keeps_inline_child_identities_and_the_parent_title() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let parent = sample_meta("parent");
+        let mut child = sample_meta("child");
+        child.source_path.clone_from(&parent.source_path);
+        child.parent_id = Some(parent.id.clone());
+        child.is_sidechain = true;
+        child.title = "Child task".into();
+        db.sync_provider_snapshot(
+            &Provider::Claude,
+            &[
+                parsed_session(child, String::new()),
+                parsed_session(parent.clone(), String::new()),
+            ],
+            true,
+            &[],
+        )
+        .unwrap();
+        let snapshot = db.source_states_for_provider("claude").unwrap();
+        let source = &snapshot[&parent.source_path];
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(source.title.as_deref(), Some("Test"));
+        assert_eq!(source.session_ids, ["parent", "child"]);
     }
 
     #[test]

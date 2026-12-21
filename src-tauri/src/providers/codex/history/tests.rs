@@ -93,6 +93,7 @@ fn pagination_preserves_prefix_and_continuation_once_across_scans_and_loads() {
     let known = HashMap::from([(
         session.meta.source_path.clone(),
         SourceState {
+            session_ids: Vec::new(),
             size: session.meta.file_size_bytes,
             mtime: session.source_mtime,
             title: Some(session.meta.title.clone()),
@@ -155,6 +156,7 @@ fn compressed_pagination_preserves_decoded_boundaries_and_physical_sizes() {
         let known = HashMap::from([(
             session.meta.source_path.clone(),
             SourceState {
+                session_ids: vec![session.meta.id.clone()],
                 size: session.meta.file_size_bytes,
                 mtime: session.source_mtime,
                 title: Some(session.meta.title.clone()),
@@ -254,6 +256,7 @@ fn pagination_rename_uses_header_identity_instead_of_segment_filename() {
     let known = HashMap::from([(
         session.meta.source_path,
         SourceState {
+            session_ids: Vec::new(),
             size: session.meta.file_size_bytes,
             mtime: session.source_mtime,
             title: Some(session.meta.title),
