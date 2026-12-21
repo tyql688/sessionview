@@ -280,9 +280,6 @@ pub(super) fn handle_user_message(
     if text.trim().is_empty() {
         return;
     }
-    if state.format == TranscriptFormat::Qoder {
-        state.qoder.add_context(&text);
-    }
     // Compaction summaries arrive as user-role lines flagged `isCompactSummary`
     // — harness output, not typed input. Route them to the same collapsed
     // [context_compacted] row as Codex/Grok/Pi compaction markers.
@@ -384,9 +381,6 @@ fn handle_tool_result(
                 continue;
             }
             if !rendered.text.trim().is_empty() {
-                if state.format == TranscriptFormat::Qoder {
-                    state.qoder.add_context(&rendered.text);
-                }
                 state.content_parts.push(rendered.text.clone());
             }
             let use_id = result_item.get("tool_use_id").and_then(|i| i.as_str());

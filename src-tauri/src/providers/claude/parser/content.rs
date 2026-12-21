@@ -114,7 +114,7 @@ pub(super) fn extract_token_usage(value: &Value) -> Option<TokenUsage> {
         long,
     ]) {
         let Ok(count) = u32::try_from(count) else {
-            log::warn!("Claude usage exceeds the supported token range");
+            log::warn!("Reported usage exceeds the supported token range");
             return None;
         };
         *target = count;

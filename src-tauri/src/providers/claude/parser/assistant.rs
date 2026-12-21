@@ -32,14 +32,6 @@ pub(super) fn handle_assistant_message(
     let usage = extract_token_usage(&msg["usage"]);
     let qoder = state.format == super::TranscriptFormat::Qoder;
     let id = msg["id"].as_str().filter(|id| !id.is_empty());
-    if qoder
-        && let Some(id) = id
-        && state
-            .qoder
-            .update_closed_call(id, usage.as_ref(), &mut state.messages)
-    {
-        return;
-    }
     let block = dedup_hash_from_entry(entry);
     let previous = block
         .as_ref()
@@ -55,24 +47,24 @@ pub(super) fn handle_assistant_message(
                 .find(|&i| state.messages[i].role != MessageRole::System)
         }
     };
-    let (usage, response) = if qoder {
-        let usage = state.qoder.record_call(
-            msg,
-            &state.messages[start..],
-            timestamp.as_deref(),
-            usage,
-            target.unwrap_or(state.messages.len()),
-        );
-        (usage, id.map(str::to_owned))
+    // A usage record closes the call, not the stream of content blocks.
+    // A tool or text block arriving later still belongs in the timeline.
+    let counted = qoder
+        && id.is_some_and(|id| {
+            state
+                .qoder
+                .update_closed_call(id, usage.as_ref(), &mut state.messages)
+        });
+    let response = if qoder {
+        id.map(str::to_owned)
     } else {
-        let response = unique_hash_from_entry(entry).or_else(|| {
+        unique_hash_from_entry(entry).or_else(|| {
             usage
                 .as_ref()
                 .and_then(|u| state.response_chains.usage_key(entry, u))
-        });
-        (usage, response)
+        })
     };
-    if let Some(usage) = usage {
+    if !counted && let Some(usage) = usage {
         target = Some(attach_usage(
             state,
             target,
@@ -85,7 +77,16 @@ pub(super) fn handle_assistant_message(
     if let Some(block) = block {
         state.assistant_blocks.insert(block, target);
     }
+    if counted {
+        return;
+    }
     if qoder {
+        state.qoder.record_call(
+            msg,
+            timestamp.as_deref(),
+            target.and_then(|i| state.messages[i].token_usage.as_ref()),
+            target,
+        );
         return;
     }
     for (i, advisor) in msg

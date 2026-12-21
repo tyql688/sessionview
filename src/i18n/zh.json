@@ -77,7 +77,7 @@
     "agent": "智能体",
     "duration": "持续时间",
     "parseWarningBadge": "{count} 行解析失败",
-    "qoderUsageHint": "Qoder 未记录用量时，按可见文本估算 token 和缓存读取量。",
+    "qoderUsageHint": "Qoder 用量计数全为零时，只统计调用次数。",
     "parseWarningTooltip": "有 {count} 行无法解析已跳过，其余消息完整",
     "copyResumeCommand": "复制恢复命令",
     "analytics": "会话分析"

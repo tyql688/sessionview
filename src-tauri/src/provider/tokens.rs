@@ -112,6 +112,20 @@ pub fn compute_token_stats_from_usage_events(
         entry.output_tokens += event.output_tokens;
         entry.cache_read_tokens += event.cache_read_input_tokens;
         entry.cache_write_tokens += event.cache_creation_input_tokens;
+        let tokens = TokenTotals {
+            input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens,
+            cache_read_tokens: event.cache_read_input_tokens,
+            cache_write_tokens: event.cache_creation_input_tokens,
+        };
+        // Qoder routing modes can collide with unrelated catalog model aliases.
+        if parsed.meta.provider == crate::models::Provider::Qoder
+            && event.cost_usd.is_none()
+            && (tokens == TokenTotals::default()
+                || matches!(entry.model.as_str(), "auto" | "efficient"))
+        {
+            continue;
+        }
         // Resolve recorded costs according to their authority, retaining
         // coverage independently of the numeric amount.
         let recorded = event.cost_usd.map(|usd| {
@@ -125,12 +139,7 @@ pub fn compute_token_stats_from_usage_events(
             recorded,
             pricing_catalog,
             &entry.model,
-            TokenTotals {
-                input_tokens: event.input_tokens,
-                output_tokens: event.output_tokens,
-                cache_read_tokens: event.cache_read_input_tokens,
-                cache_write_tokens: event.cache_creation_input_tokens,
-            },
+            tokens,
             if parsed.meta.provider == crate::models::Provider::Codex {
                 pricing::RequestBilling::Codex(event.codex_service_tier.as_deref())
             } else {

@@ -1,5 +1,5 @@
 //! Synthetic Qoder transcript parsing regressions: inline image sources,
-//! local token estimation, real compaction usage, system rows, and titles.
+//! call counts, recorded compaction usage, system rows, and titles.
 
 use std::fs;
 
@@ -14,21 +14,19 @@ use crate::providers::claude::parser::{
 };
 
 #[test]
-fn qoder_call_usage_is_estimated_from_visible_chars() {
+fn zero_counters_count_a_call_without_message_tokens() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join(format!("{SESSION_ID}.jsonl"));
     fs::write(&file, sample_root_lines().join("\n") + "\n").unwrap();
 
     let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).expect("parse");
-    // "Hello Qoder" (11) is the prompt; a1 generates 7 + 18 + 17 chars
-    // ("plan it", "Running a command.", the Bash input JSON). The first call
-    // has no cached prefix, so its 2-token prompt is uncached input.
     assert_eq!(parsed.usage_events.len(), 1);
     let event = &parsed.usage_events[0];
-    assert_eq!(event.input_tokens, 2);
+    assert_eq!(event.turn_count, 1);
+    assert_eq!(event.input_tokens, 0);
     assert_eq!(event.cache_read_input_tokens, 0);
     assert_eq!(event.cache_creation_input_tokens, 0);
-    assert_eq!(event.output_tokens, 10);
+    assert_eq!(event.output_tokens, 0);
     assert_eq!(event.model, "qmodel-example");
     assert_eq!(event.timestamp, "2026-06-01T10:00:01.000Z");
     assert_eq!(event.usage_hash.as_deref(), Some("msg-1"));
@@ -38,16 +36,7 @@ fn qoder_call_usage_is_estimated_from_visible_chars() {
         .iter()
         .find(|m| m.role == MessageRole::Tool)
         .expect("Bash tool message");
-    let usage = bash
-        .token_usage
-        .as_ref()
-        .expect("estimated usage on the call");
-    assert_eq!(usage.input_tokens, 2);
-    assert_eq!(usage.cache_read_input_tokens, 0);
-    assert_eq!(usage.cache_creation_input_tokens, 0);
-    assert_eq!(usage.output_tokens, 10);
-    assert_eq!(bash.model.as_deref(), Some("qmodel-example"));
-    assert_eq!(bash.usage_hash.as_deref(), Some("msg-1"));
+    assert!(bash.token_usage.is_none());
 
     // a2 carries no `message.usage` record, so it closes no call.
     let done = parsed
@@ -340,7 +329,7 @@ fn qoder_compact_usage_follows_the_latest_assistant_model() {
 }
 
 #[test]
-fn qoder_estimated_usage_sums_split_records_and_prior_context() {
+fn split_records_count_each_call_once_without_inventing_usage() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join(format!("{SESSION_ID}.jsonl"));
     let read_input = r#"{"path":"a"}"#;
@@ -367,96 +356,27 @@ fn qoder_estimated_usage_sums_split_records_and_prior_context() {
     fs::write(&file, lines.join("\n") + "\n").unwrap();
 
     let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).expect("parse");
-    // Call 1: "hello" (5) is the prompt; the message id generated
-    // "look" + "doing it" + the Read input JSON (4 + 8 + 12 = 24) across
-    // three records, closed by the usage-bearing last record. First call:
-    // its 1-token prompt is uncached input.
-    // Call 2 (3s later, inside the cache TTL): prompt is 5 + 24 + "ok" (2)
-    // = 31 chars (7 tokens); the previous 1-token prompt is read from cache
-    // and the remaining 6 tokens are uncached input; "done" is 4 chars.
     assert_eq!(parsed.usage_events.len(), 2);
-    let first = &parsed.usage_events[0];
-    assert_eq!(
-        (
-            first.input_tokens,
-            first.cache_read_input_tokens,
-            first.cache_creation_input_tokens,
-            first.output_tokens
-        ),
-        (1, 0, 0, 6),
-        "split records of one message id sum into one call"
-    );
-    assert_eq!(first.model, "qmodel-example");
-    assert_eq!(first.timestamp, "2026-06-01T10:00:02.000Z");
-    assert_eq!(first.usage_hash.as_deref(), Some("msg-1"));
-    let second = &parsed.usage_events[1];
-    assert_eq!(
-        (
-            second.input_tokens,
-            second.cache_read_input_tokens,
-            second.cache_creation_input_tokens,
-            second.output_tokens
-        ),
-        (6, 1, 0, 1),
-        "the next call's prompt includes prior output and tool results, \
-         and reads the previous prompt back from cache"
-    );
-    assert_eq!(second.usage_hash.as_deref(), Some("msg-2"));
-
-    // The estimate is mirrored on the message that closes each call.
-    let read_tool = parsed
-        .messages
-        .iter()
-        .find(|m| m.tool_name.as_deref() == Some("Read"))
-        .expect("Read tool message");
-    assert_eq!(
-        read_tool.token_usage.as_ref().map(|u| (
-            u.input_tokens,
-            u.cache_read_input_tokens,
-            u.cache_creation_input_tokens,
-            u.output_tokens
-        )),
-        Some((1, 0, 0, 6))
-    );
-    let done = parsed
-        .messages
-        .iter()
-        .find(|m| m.content == "done")
-        .expect("assistant message");
-    assert_eq!(
-        done.token_usage.as_ref().map(|u| (
-            u.input_tokens,
-            u.cache_read_input_tokens,
-            u.cache_creation_input_tokens,
-            u.output_tokens
-        )),
-        Some((6, 1, 0, 1))
-    );
-
-    // Authoritative totals come from the events, and per-model stats keep the
-    // estimated calls (the model is recorded, only its price is unknown).
+    assert_eq!(parsed.usage_events[0].usage_hash.as_deref(), Some("msg-1"));
+    assert_eq!(parsed.usage_events[1].usage_hash.as_deref(), Some("msg-2"));
+    assert!(parsed.messages.iter().all(|m| m.token_usage.is_none()));
     let provider = QoderProvider::with_projects_dir(dir.path().join("projects"));
     let rows = provider.compute_token_stats(&parsed, None, None);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].model, "qmodel-example");
     assert_eq!(rows[0].turn_count, 2);
-    assert_eq!(rows[0].input_tokens, 7);
-    assert_eq!(rows[0].cache_read_tokens, 1);
+    assert_eq!(rows[0].input_tokens, 0);
+    assert_eq!(rows[0].cache_read_tokens, 0);
     assert_eq!(rows[0].cache_write_tokens, 0);
-    assert_eq!(rows[0].output_tokens, 7);
-    assert_eq!(
-        rows[0].cost_usd, 0.0,
-        "pseudonym model has no catalog price"
-    );
+    assert_eq!(rows[0].output_tokens, 0);
+    assert_eq!(rows[0].estimated_turns + rows[0].reported_turns, 0);
+    assert_eq!(rows[0].cost_usd, 0.0);
     let loaded = crate::provider::LoadedSession::from_parsed(parsed);
-    assert_eq!(loaded.token_totals.input_tokens, 7);
-    assert_eq!(loaded.token_totals.cache_read_tokens, 1);
-    assert_eq!(loaded.token_totals.cache_write_tokens, 0);
-    assert_eq!(loaded.token_totals.output_tokens, 7);
+    assert_eq!(loaded.token_totals, crate::models::TokenTotals::default());
 }
 
 #[test]
-fn qoder_token_estimate_restarts_context_at_compaction_boundary() {
+fn compaction_metadata_does_not_supply_missing_call_tokens() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join(format!("{SESSION_ID}.jsonl"));
     let lines = [
@@ -480,33 +400,20 @@ fn qoder_token_estimate_restarts_context_at_compaction_boundary() {
 
     let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).expect("parse");
     assert_eq!(parsed.usage_events.len(), 2);
-    // Call 1: prompt "1234567890" (10) + "a" (1) -> prompt (10)/4 = 2 tokens,
-    // all uncached input; output 1.
-    assert_eq!(
-        (
-            parsed.usage_events[0].input_tokens,
-            parsed.usage_events[0].cache_read_input_tokens,
-            parsed.usage_events[0].output_tokens
-        ),
-        (2, 0, 1)
+    assert!(
+        parsed
+            .usage_events
+            .iter()
+            .all(|event| event.turn_count == 1)
     );
-    // Call 2: the boundary restarted the context, so its prompt is only the
-    // 20-char compaction summary that follows (5 tokens) and the cached
-    // prefix is gone too — had the old context leaked through, the previous
-    // 2-token prompt would have been read from cache.
     assert_eq!(
-        (
-            parsed.usage_events[1].input_tokens,
-            parsed.usage_events[1].cache_read_input_tokens,
-            parsed.usage_events[1].output_tokens
-        ),
-        (5, 0, 1),
-        "context and cached prefix before the compaction must not leak through"
+        crate::provider::LoadedSession::from_parsed(parsed).token_totals,
+        crate::models::TokenTotals::default()
     );
 }
 
 #[test]
-fn qoder_estimate_cache_split_follows_the_prompt_cache_ttl() {
+fn time_between_calls_cannot_establish_cache_hits() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join(format!("{SESSION_ID}.jsonl"));
     let lines = [
@@ -530,35 +437,20 @@ fn qoder_estimate_cache_split_follows_the_prompt_cache_ttl() {
 
     let parsed = parse_session_file_for(&file, TranscriptFormat::Qoder).expect("parse");
     assert_eq!(parsed.usage_events.len(), 3);
-    // Call 1: 10-char prompt -> 2 uncached input tokens.
-    // Call 2 (120s later, inside the 5-minute TTL): prompt is 11 + 15 + 1
-    // = 26 chars -> 6 tokens; 2 read from cache, 4 uncached input.
-    // Call 3 (480s later, past the TTL): prompt is 27 + 1 = 28 chars -> 6
-    // tokens; the cache expired, so all 6 are uncached input.
-    let splits: Vec<(u64, u64, u64)> = parsed
-        .usage_events
-        .iter()
-        .map(|event| {
-            (
-                event.input_tokens,
-                event.cache_read_input_tokens,
-                event.output_tokens,
-            )
-        })
-        .collect();
-    assert_eq!(splits, vec![(2, 0, 1), (4, 2, 1), (6, 0, 1)]);
+    for event in parsed.usage_events {
+        assert_eq!(event.cache_read_input_tokens, 0);
+        assert_eq!(event.cache_creation_input_tokens, 0);
+    }
 }
 
 #[test]
-fn qoder_recorded_token_counts_override_the_estimate() {
+fn qoder_recorded_token_counts_are_disjoint() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join(format!("{SESSION_ID}.jsonl"));
     let lines = [
         format!(
             r#"{{"type":"user","uuid":"u1","timestamp":"2026-06-01T10:00:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"hello"}}]}},"cwd":"/tmp/demo-project","sessionId":"{SESSION_ID}"}}"#
         ),
-        // A transcript that exposes recorded counts (QODER_EXPOSE_TOKEN_USAGE)
-        // carries the disjoint Anthropic counters itself.
         format!(
             r#"{{"type":"assistant","uuid":"a1","timestamp":"2026-06-01T10:00:01.000Z","message":{{"id":"msg-1","role":"assistant","model":"qmodel-example","content":[{{"type":"text","text":"answer"}}],"usage":{{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":50,"context_usage_ratio":0.001}}}},"cwd":"/tmp/demo-project","sessionId":"{SESSION_ID}"}}"#
         ),
@@ -646,6 +538,35 @@ fn parse_rows(rows: &[serde_json::Value]) -> crate::provider::ParsedSession {
 }
 
 #[test]
+fn desktop_routing_mode_keeps_compaction_tokens_without_pricing_an_unrelated_model() {
+    use serde_json::json;
+    let catalog = crate::pricing::parse_catalog(
+        r#"{"kilo-auto/efficient":{"input_cost_per_token":1,"output_cost_per_token":1}}"#,
+    )
+    .unwrap();
+    assert!(catalog.contains_key("efficient"));
+    let parsed = parse_rows(&[
+        json!({"type":"user","message":{"content":"check this"}}),
+        json!({"type":"assistant","timestamp":"2026-06-01T10:00:00Z",
+            "message":{"model":"efficient","id":"one","content":[{"type":"text","text":"Done."}],
+            "usage":{"input_tokens":0,"output_tokens":0}}}),
+        json!({"type":"system","subtype":"compact_boundary","timestamp":"2026-06-01T10:00:01Z",
+            "compactMetadata":{"trigger":"manual","preTokens":100},
+            "compactUsage":{"input_tokens":90,"output_tokens":10}}),
+    ]);
+    let provider = QoderProvider::with_projects_dir(Default::default());
+    let rows = provider.compute_token_stats(&parsed, Some(&catalog), None);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        (row.turn_count, row.input_tokens, row.output_tokens),
+        (2, 90, 10)
+    );
+    assert_eq!(row.estimated_turns + row.reported_turns, 0);
+    assert_eq!(row.cost_usd, 0.0);
+}
+
+#[test]
 fn desktop_error_is_visible_without_becoming_a_model_or_billed_call() {
     use serde_json::json;
     let parsed = parse_rows(&[
@@ -662,7 +583,7 @@ fn desktop_error_is_visible_without_becoming_a_model_or_billed_call() {
 }
 
 #[test]
-fn estimates_count_text_characters_and_keep_images_out_of_search_and_usage() {
+fn images_and_visible_text_do_not_create_token_usage() {
     use serde_json::json;
     let data = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
     let image = json!({"type":"image","source":{"type":"base64","data":data}});
@@ -680,13 +601,12 @@ fn estimates_count_text_characters_and_keep_images_out_of_search_and_usage() {
     let key = user.lines().next().unwrap();
     assert!(parsed.embedded_images.contains_marker(key));
     assert_eq!(&parsed.messages[1].content, key);
-    assert_eq!(parsed.usage_events[0].input_tokens, 1);
-    assert_eq!(parsed.usage_events[1].input_tokens, 0);
-    assert_eq!(parsed.usage_events[1].output_tokens, 1);
+    assert_eq!(parsed.usage_events.len(), 2);
+    assert!(parsed.messages.iter().all(|m| m.token_usage.is_none()));
 }
 
 #[test]
-fn model_change_invalidates_cached_prefix_and_replayed_usage_is_counted_once() {
+fn replayed_calls_are_counted_once_across_models() {
     use serde_json::json;
     let close = json!({"type":"assistant","uuid":"u2","timestamp":"2026-06-01T10:00:01Z",
         "message":{"model":"second","id":"b","content":"done","usage":{"input_tokens":0,"output_tokens":0}}});
@@ -697,19 +617,18 @@ fn model_change_invalidates_cached_prefix_and_replayed_usage_is_counted_once() {
         close.clone(),
         close,
     ]);
-    assert_eq!(parsed.usage_events[1].cache_read_input_tokens, 0);
     assert_eq!(parsed.usage_events.len(), 2);
+    assert_eq!(parsed.usage_events[0].model, "first");
+    assert_eq!(parsed.usage_events[1].model, "second");
     assert_eq!(parsed.messages.len(), 3);
     assert_eq!(
-        crate::provider::LoadedSession::from_parsed(parsed)
-            .token_totals
-            .input_tokens,
-        3
+        crate::provider::LoadedSession::from_parsed(parsed).token_totals,
+        crate::models::TokenTotals::default()
     );
 }
 
 #[test]
-fn partial_tail_keeps_recorded_usage_but_skips_incomplete_estimates() {
+fn partial_tail_and_full_parse_keep_only_recorded_tokens() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join(format!("{SESSION_ID}.jsonl"));
     let mut rows = vec![r#"{"type":"user","message":{"content":"previous turn"}}"#; 70];
@@ -724,18 +643,48 @@ fn partial_tail_keeps_recorded_usage_but_skips_incomplete_estimates() {
     );
     let full = parse_session_file_for(&file, TranscriptFormat::Qoder).unwrap();
     assert_eq!(full.usage_events.len(), 2);
+    assert!(full.messages[full.messages.len() - 2].token_usage.is_none());
+    let totals = crate::provider::LoadedSession::from_parsed(full).token_totals;
+    assert_eq!(
+        (
+            totals.input_tokens,
+            totals.output_tokens,
+            totals.cache_read_tokens,
+            totals.cache_write_tokens
+        ),
+        (123, 4, 0, 0)
+    );
 }
 
 #[test]
-fn recorded_usage_replaces_an_estimate_for_the_same_message() {
+fn late_blocks_keep_their_tool_identity_without_counting_a_second_call() {
     use serde_json::json;
-    let estimate = json!({"type":"assistant","uuid":"a1","timestamp":"2026-06-01T10:00:01Z",
+    let late = json!({"type":"assistant","uuid":"block-b","message":{"id":"one","model":"demo",
+        "content":[{"type":"tool_use","id":"read","name":"Read","input":{}}]}});
+    let parsed = parse_rows(&[
+        json!({"type":"user","message":{"content":"check"}}),
+        json!({"type":"assistant","uuid":"block-a","message":{"id":"one","model":"demo",
+            "content":"checking","usage":{"input_tokens":0,"output_tokens":0}}}),
+        late.clone(),
+        late,
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"read","content":"result"}]}}),
+    ]);
+    assert_eq!(parsed.usage_events.len(), 1);
+    assert_eq!(parsed.messages.len(), 3);
+    assert_eq!(parsed.messages[2].tool_name.as_deref(), Some("Read"));
+    assert_eq!(parsed.messages[2].content, "result");
+}
+
+#[test]
+fn replayed_measurement_fills_in_a_zeroed_call() {
+    use serde_json::json;
+    let zeroed = json!({"type":"assistant","uuid":"a1","timestamp":"2026-06-01T10:00:01Z",
         "message":{"model":"test","id":"a","content":"answer","usage":{"input_tokens":0,"output_tokens":0}}});
-    let mut measured = estimate.clone();
+    let mut measured = zeroed.clone();
     measured["message"]["usage"] = json!({"input_tokens":17,"output_tokens":3});
     let parsed = parse_rows(&[
         json!({"type":"user","message":{"content":"test"}}),
-        estimate,
+        zeroed,
         measured,
     ]);
     assert_eq!(parsed.usage_events.len(), 1);

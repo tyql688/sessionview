@@ -1,198 +1,174 @@
 //! Qoder writes one usage object at the end of a possibly multi-record model call.
+//! Explicit zero counters identify a completed call with no measured token usage.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::models::{Message, MessageRole, TokenUsage};
+use crate::models::{Message, TokenTotals, TokenUsage};
 use crate::provider::UsageEvent;
 
 struct ClosedCall {
     event: usize,
-    message: usize,
-    estimated: bool,
+    message: Option<usize>,
 }
 
 #[derive(Default)]
 pub(crate) struct QoderUsage {
     pub(crate) events: Vec<UsageEvent>,
     pub(crate) active_model: Option<String>,
-    pub(crate) partial_context: bool,
-    pub(crate) seen_compactions: HashSet<String>,
+    seen_compactions: HashSet<String>,
     calls: HashMap<String, ClosedCall>,
-    context_chars: usize,
-    turn_chars: usize,
-    turn_message_id: Option<String>,
-    previous_prompt_tokens: u64,
-    previous_call_epoch: Option<i64>,
+}
+
+/// Missing usage on a streamed content block does not close the call.
+fn call_totals(raw: &Value, recorded: Option<&TokenUsage>) -> Option<TokenTotals> {
+    let mut totals = TokenTotals::default();
+    if let Some(usage) = recorded {
+        totals.add_usage(usage);
+    } else if raw["input_tokens"] != 0 || raw["output_tokens"] != 0 {
+        return None;
+    }
+    Some(totals)
 }
 
 impl QoderUsage {
-    pub(crate) fn set_model(&mut self, model: &str) {
-        if self.active_model.as_deref() != Some(model) {
-            self.active_model = Some(model.to_owned());
-            self.previous_call_epoch = None;
-        }
-    }
-
-    pub(crate) fn add_context(&mut self, text: &str) {
-        // Rendered image keys, paths and placeholders are not prompt text.
-        self.context_chars += text
-            .lines()
-            .filter(|line| !(line.starts_with("[Image") && line.ends_with(']')))
-            .map(|line| line.chars().count())
-            .sum::<usize>();
-    }
-
-    /// A replay can supply real counters for a previously zeroed call. Replace
-    /// the estimate on both surfaces, even if the measurement is smaller.
+    /// A replay can supply measured counters for a call already counted.
     pub(crate) fn update_closed_call(
         &mut self,
         id: &str,
         measured: Option<&TokenUsage>,
         messages: &mut [Message],
     ) -> bool {
-        let Some(call) = self.calls.get_mut(id) else {
+        let Some(call) = self.calls.get(id) else {
             return false;
         };
         let Some(usage) = measured else {
             return true;
         };
-        let message = &mut messages[call.message];
-        if call.estimated
-            || message
+        let event = &mut self.events[call.event];
+        if let Some(index) = call.message {
+            let message = &mut messages[index];
+            if message
                 .token_usage
                 .as_ref()
-                .is_none_or(|u| usage.cumulative_rank() > u.cumulative_rank())
-        {
-            let event = &mut self.events[call.event];
-            event.input_tokens = u64::from(usage.input_tokens);
-            event.output_tokens = u64::from(usage.output_tokens);
-            event.cache_read_input_tokens = u64::from(usage.cache_read_input_tokens);
-            event.cache_creation_input_tokens = u64::from(usage.cache_creation_input_tokens);
+                .is_some_and(|u| usage.cumulative_rank() <= u.cumulative_rank())
+            {
+                return true;
+            }
             message.token_usage = Some(usage.clone());
-            call.estimated = false;
+            message.usage_hash.clone_from(&event.usage_hash);
+        } else if usage.total_tokens()
+            <= event.input_tokens
+                + event.output_tokens
+                + event.cache_read_input_tokens
+                + event.cache_creation_input_tokens
+        {
+            return true;
         }
+        event.input_tokens = u64::from(usage.input_tokens);
+        event.output_tokens = u64::from(usage.output_tokens);
+        event.cache_read_input_tokens = u64::from(usage.cache_read_input_tokens);
+        event.cache_creation_input_tokens = u64::from(usage.cache_creation_input_tokens);
         true
     }
 
     pub(crate) fn record_call(
         &mut self,
         msg: &Value,
-        output: &[Message],
         timestamp: Option<&str>,
-        recorded: Option<TokenUsage>,
-        target: usize,
-    ) -> Option<TokenUsage> {
-        let id = msg["id"].as_str().filter(|id| !id.is_empty());
+        recorded: Option<&TokenUsage>,
+        target: Option<usize>,
+    ) {
         if let Some(model) = msg["model"]
             .as_str()
             .map(str::trim)
             .filter(|m| !m.is_empty())
         {
-            self.set_model(model);
+            self.active_model = Some(model.to_owned());
         }
-        let chars = output
-            .iter()
-            .map(|m| match m.role {
-                MessageRole::Assistant => m.content.chars().count(),
-                MessageRole::Tool => m.tool_input.as_deref().map_or(0, |s| s.chars().count()),
-                MessageRole::System => m
-                    .content
-                    .strip_prefix("[thinking]\n")
-                    .map_or(0, |s| s.chars().count()),
-                _ => 0,
-            })
-            .sum();
-        let counters = &msg["usage"];
-        let zeroed = counters["input_tokens"].as_u64() == Some(0)
-            && counters["output_tokens"].as_u64() == Some(0);
-        let estimated = self.record_output(id, chars, zeroed || recorded.is_some(), timestamp);
-        let measured = recorded.is_some();
-        let usage = recorded.or(estimated)?;
+        let Some(totals) = call_totals(&msg["usage"], recorded) else {
+            return;
+        };
+        let id = msg["id"].as_str().filter(|id| !id.is_empty());
         if let Some(id) = id {
             self.calls.insert(
                 id.to_owned(),
                 ClosedCall {
                     event: self.events.len(),
                     message: target,
-                    estimated: !measured,
                 },
             );
         }
-        self.events.push(UsageEvent {
-            codex_service_tier: None,
-            timestamp: timestamp.unwrap_or_default().to_owned(),
-            model: self.active_model.clone().unwrap_or_default(),
-            turn_count: 1,
-            input_tokens: u64::from(usage.input_tokens),
-            output_tokens: u64::from(usage.output_tokens),
-            cache_read_input_tokens: u64::from(usage.cache_read_input_tokens),
-            cache_creation_input_tokens: u64::from(usage.cache_creation_input_tokens),
-            usage_hash: id.map(str::to_string),
-            cost_usd: None,
-            cost_is_estimate: false,
-        });
-        Some(usage)
+        self.events.push(event(
+            timestamp,
+            self.active_model.clone(),
+            id.map(str::to_owned),
+            totals,
+        ));
     }
 
-    /// Compaction replaces the prompt with a summary; the running context
-    /// and the cached prefix restart from the summary turn that follows.
-    pub(crate) fn reset_context(&mut self) {
-        self.partial_context = false;
-        self.context_chars = 0;
-        self.turn_message_id = None;
-        self.turn_chars = 0;
-        self.previous_prompt_tokens = 0;
-        self.previous_call_epoch = None;
-    }
-
-    /// Account one assistant record's generated characters. Qoder puts the
-    /// call's `message.usage` on the last record of a message id, so
-    /// `closes_call` marks the record that yields the estimated usage.
-    fn record_output(
+    /// Qoder reports cache-inclusive input only on compaction boundaries.
+    pub(crate) fn record_compaction(
         &mut self,
-        message_id: Option<&str>,
-        chars: usize,
-        closes_call: bool,
+        entry: &Value,
         timestamp: Option<&str>,
-    ) -> Option<TokenUsage> {
-        if self.turn_message_id.as_deref() != message_id {
-            self.turn_message_id = message_id.map(str::to_string);
-            self.turn_chars = 0;
-        }
-        self.turn_chars += chars;
-        self.context_chars += chars;
-        if !closes_call || self.partial_context || self.turn_chars == 0 {
-            return None;
-        }
-        let prompt_chars = self.context_chars - self.turn_chars;
-        let prompt_tokens = (prompt_chars / 4).max(usize::from(prompt_chars > 0)) as u64;
-        let output_tokens = (self.turn_chars / 4).max(1) as u32;
-        self.turn_chars = 0;
-        const CACHE_TTL_SECONDS: i64 = 5 * 60;
-        let now = timestamp.and_then(crate::provider::util::parse_rfc3339_epoch_seconds);
-        let cache_fresh = self.active_model.is_some()
-            && self
-                .previous_call_epoch
-                .zip(now)
-                .is_some_and(|(previous, now)| (0..=CACHE_TTL_SECONDS).contains(&(now - previous)));
-        let cache_read = if cache_fresh {
-            prompt_tokens.min(self.previous_prompt_tokens)
-        } else {
-            0
+        measured: Option<TokenUsage>,
+        warnings: &mut u32,
+    ) {
+        let Some(mut totals) = call_totals(&entry["compactUsage"], measured.as_ref()) else {
+            log::warn!("Qoder compactUsage carries no token counts");
+            *warnings = warnings.saturating_add(1);
+            return;
         };
-        self.previous_prompt_tokens = prompt_tokens;
-        self.previous_call_epoch = now;
-        Some(TokenUsage {
-            // Uncached new input, matching how the other providers report
-            // `input_tokens` next to `cache_read_input_tokens`; Qoder records
-            // no cache-write accounting on estimated calls.
-            input_tokens: (prompt_tokens - cache_read) as u32,
-            output_tokens,
-            cache_creation_input_tokens: 0,
-            cache_creation_1h_input_tokens: 0,
-            cache_read_input_tokens: cache_read as u32,
-        })
+        let key = entry["uuid"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("compact:{id}"));
+        if let Some(id) = &key
+            && !self.seen_compactions.insert(id.clone())
+        {
+            return;
+        }
+        totals.input_tokens = totals
+            .input_tokens
+            .saturating_sub(totals.cache_read_tokens)
+            .saturating_sub(totals.cache_write_tokens);
+        let model = entry["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.active_model.clone());
+        if model.is_none() {
+            log::warn!("Qoder compact usage has no model");
+            *warnings = warnings.saturating_add(1);
+        }
+        if timestamp.is_none_or(str::is_empty) {
+            log::warn!("Qoder compact usage has no timestamp");
+            *warnings = warnings.saturating_add(1);
+        }
+        self.events.push(event(timestamp, model, key, totals));
+    }
+}
+
+fn event(
+    timestamp: Option<&str>,
+    model: Option<String>,
+    usage_hash: Option<String>,
+    totals: TokenTotals,
+) -> UsageEvent {
+    UsageEvent {
+        codex_service_tier: None,
+        timestamp: timestamp.unwrap_or_default().to_owned(),
+        model: model.unwrap_or_default(),
+        turn_count: 1,
+        input_tokens: totals.input_tokens,
+        output_tokens: totals.output_tokens,
+        cache_read_input_tokens: totals.cache_read_tokens,
+        cache_creation_input_tokens: totals.cache_write_tokens,
+        usage_hash,
+        cost_usd: None,
+        cost_is_estimate: false,
     }
 }

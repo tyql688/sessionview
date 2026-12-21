@@ -292,7 +292,7 @@ fn scan_jsonl_lines<R: BufRead>(reader: R, path: &Path, accum: &mut ScanAccum) -
                         .map(str::trim)
                         .filter(|model| !model.is_empty())
                     {
-                        accum.state.qoder.set_model(model);
+                        accum.state.qoder.active_model = Some(model.to_owned());
                     }
                 }
                 // Current Claude Code writes `customTitle` / `aiTitle`;
@@ -613,8 +613,6 @@ pub struct ClaudeTailResult {
 /// - **No title / project_path / metadata computation.** The caller
 ///   already has `SessionMeta` from the DB; this function returns only
 ///   the message slice + parse warnings.
-/// - Qoder estimates require a complete context. A partial tail keeps
-///   recorded usage and resumes estimation at a compaction boundary.
 /// - **No cancellation check inside the byte-offset scan.** mmap walk
 ///   is O(small constant) — usually a few hundred KB of trailing bytes
 ///   — so there's nothing meaningful to cancel before the dispatch
@@ -633,10 +631,9 @@ pub(crate) fn parse_session_tail_for(
     // reasonable chance of landing fully inside the parsed range.
     let safety_buffer = target_messages / 4 + 50;
     let scan_lines = target_messages.saturating_add(safety_buffer);
-    let (reader, window) = open_tail_reader(path, scan_lines, format.provider().key())?;
+    let (reader, _) = open_tail_reader(path, scan_lines, format.provider().key())?;
 
     let mut accum = ScanAccum::new(format);
-    accum.state.qoder.partial_context = !window.covers_whole_file;
     match scan_jsonl_lines(reader, path, &mut accum) {
         ScanOutcome::Completed => {}
         ScanOutcome::Canceled => return None,

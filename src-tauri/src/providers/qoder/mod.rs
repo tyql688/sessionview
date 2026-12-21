@@ -5,9 +5,8 @@
 //!
 //! The Claude-format reader handles content blocks and tool pairing. Qoder
 //! adds inline images, runtime configuration, API errors and compaction usage.
-//! When a call has zero counters we estimate tokens from visible characters.
-//! The previous prompt is an estimated cache read only within five minutes
-//! on the same model. A compaction starts a fresh context.
+//! Completed calls count once even when Qoder withholds token counters.
+//! Only measured usage contributes to token and cache totals.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -42,7 +41,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "qoder"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("3")
+        Some("4")
     }
 }
 

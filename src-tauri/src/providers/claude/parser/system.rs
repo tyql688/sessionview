@@ -1,12 +1,10 @@
 //! System-record handling: turns `system` lines (turn durations, compaction
 //! boundaries, API retries/errors, hook summaries, local commands,
-//! informational notices) into timeline rows, and records Qoder's
-//! `compactUsage` out-of-band usage.
+//! informational notices) into timeline rows.
 
 use serde_json::Value;
 
 use crate::models::{Message, MessageKind};
-use crate::provider::UsageEvent;
 
 use super::content::extract_token_usage;
 use super::handlers::flush_pending;
@@ -43,11 +41,13 @@ pub(super) fn handle_system_message(
             )
         }
         "compact_boundary" => {
-            // Only Qoder writes `compactUsage`; Claude Code's boundary
-            // records carry no usage, and its usage convention differs.
-            if state.format == TranscriptFormat::Qoder {
-                record_compaction_usage(entry, state, timestamp.as_deref());
-                state.qoder.reset_context();
+            if state.format == TranscriptFormat::Qoder && entry["compactUsage"].is_object() {
+                state.qoder.record_compaction(
+                    entry,
+                    timestamp.as_deref(),
+                    extract_token_usage(&entry["compactUsage"]),
+                    &mut state.parse_warning_count,
+                );
             }
             let pre_tokens = entry
                 .get("compactMetadata")
@@ -181,64 +181,6 @@ pub(super) fn append_system_message(
     state.messages.push(Message {
         timestamp,
         ..Message::system(content)
-    });
-}
-
-/// Qoder compactUsage includes cache reads and writes in its input total.
-/// Keep model-less counts for session totals, with a warning for per-model stats.
-fn record_compaction_usage(entry: &Value, state: &mut ParseState, timestamp: Option<&str>) {
-    let Some(compact_usage) = entry.get("compactUsage").filter(|value| value.is_object()) else {
-        return;
-    };
-    let Some(raw) = extract_token_usage(compact_usage) else {
-        log::warn!("Qoder compactUsage carries no token counts");
-        state.parse_warning_count = state.parse_warning_count.saturating_add(1);
-        return;
-    };
-    let cache_read = u64::from(raw.cache_read_input_tokens);
-    let cache_write = u64::from(raw.cache_creation_input_tokens);
-    let input = u64::from(raw.input_tokens)
-        .saturating_sub(cache_read)
-        .saturating_sub(cache_write);
-    let model = entry
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_string)
-        .or_else(|| state.qoder.active_model.clone())
-        .unwrap_or_default();
-    let timestamp = timestamp.unwrap_or_default().to_string();
-    if model.is_empty() {
-        log::warn!("Qoder compact usage has no model");
-        state.parse_warning_count = state.parse_warning_count.saturating_add(1);
-    }
-    if timestamp.is_empty() {
-        log::warn!("Qoder compact usage has no timestamp");
-        state.parse_warning_count = state.parse_warning_count.saturating_add(1);
-    }
-    let usage_hash = entry
-        .get("uuid")
-        .and_then(Value::as_str)
-        .filter(|uuid| !uuid.is_empty())
-        .map(|uuid| format!("compact:{uuid}"));
-    if let Some(key) = &usage_hash
-        && !state.qoder.seen_compactions.insert(key.clone())
-    {
-        return;
-    }
-    state.qoder.events.push(UsageEvent {
-        codex_service_tier: None,
-        timestamp,
-        model,
-        turn_count: 1,
-        input_tokens: input,
-        output_tokens: u64::from(raw.output_tokens),
-        cache_read_input_tokens: cache_read,
-        cache_creation_input_tokens: cache_write,
-        usage_hash,
-        cost_usd: None,
-        cost_is_estimate: false,
     });
 }
 

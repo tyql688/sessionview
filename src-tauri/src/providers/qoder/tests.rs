@@ -157,8 +157,7 @@ fn scan_all_discovers_root_and_subagent_transcripts_and_ignores_sidecars() {
         Some("a1")
     );
 
-    // Per-call token counters are zeroed by Qoder; usage comes from the
-    // local estimator (checked in `qoder_call_usage_is_estimated_from_visible_chars`).
+    assert!(bash.token_usage.is_none());
     assert_eq!(root.usage_events.len(), 1);
     assert_eq!(root.meta.input_tokens, 0, "totals fill at index time");
     assert_eq!(root.meta.output_tokens, 0);

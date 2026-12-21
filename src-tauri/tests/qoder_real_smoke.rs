@@ -13,9 +13,109 @@
 
 #![cfg(test)]
 
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+
+use serde_json::Value;
 use sessionview_lib::models::{MessageRole, Provider};
 use sessionview_lib::provider::SessionProvider;
 use sessionview_lib::providers::qoder::QoderProvider;
+
+#[test]
+#[ignore = "requires a Qoder desktop session with measured compaction usage"]
+fn compaction_events_match_uncached_usage_in_the_transcript() {
+    let provider = QoderProvider::new().expect("Qoder home");
+    let mut checked = 0;
+    for session in provider.scan_all().expect("scan_all") {
+        let file = std::fs::File::open(&session.meta.source_path).expect("open transcript");
+        for line in BufReader::new(file).lines() {
+            let row: Value = serde_json::from_str(&line.expect("read record")).expect("JSONL");
+            let usage = &row["compactUsage"];
+            if row["subtype"] != "compact_boundary"
+                || usage["cache_read_input_tokens"] != 0
+                || usage["cache_creation_input_tokens"] != 0
+            {
+                continue;
+            }
+            let id = format!("compact:{}", row["uuid"].as_str().expect("boundary id"));
+            let mut matches = session
+                .usage_events
+                .iter()
+                .filter(|e| e.usage_hash.as_ref() == Some(&id));
+            let event = matches.next().expect("compaction must have an event");
+            assert!(matches.next().is_none());
+            assert_eq!(event.turn_count, 1);
+            assert_eq!(Some(event.input_tokens), usage["input_tokens"].as_u64());
+            assert_eq!(Some(event.output_tokens), usage["output_tokens"].as_u64());
+            assert_eq!(
+                event.cache_read_input_tokens + event.cache_creation_input_tokens,
+                0
+            );
+            if event.input_tokens + event.output_tokens > 0 {
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "requires a measured uncached compaction");
+    eprintln!("Qoder desktop compactions checked: {checked}");
+}
+
+#[test]
+#[ignore = "requires Qoder calls with zeroed counters"]
+fn zeroed_desktop_calls_count_once_without_tokens() {
+    let provider = QoderProvider::new().expect("Qoder home");
+    let mut checked = 0;
+    for session in provider.scan_all().expect("scan_all") {
+        let file = std::fs::File::open(&session.meta.source_path).expect("open transcript");
+        let mut calls = HashMap::new();
+        for line in BufReader::new(file).lines() {
+            let Ok(row) = serde_json::from_str::<Value>(&line.expect("read record")) else {
+                continue;
+            };
+            let msg = &row["message"];
+            if row["type"] != "assistant"
+                || row["isApiErrorMessage"] == true
+                || msg["model"] == "<synthetic>"
+            {
+                continue;
+            }
+            let Some(id) = msg["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let u = &msg["usage"];
+            if u["input_tokens"].is_number() && u["output_tokens"].is_number() {
+                let zero = u["input_tokens"] == 0
+                    && u["output_tokens"] == 0
+                    && u["cache_read_input_tokens"].as_u64().unwrap_or(0) == 0
+                    && u["cache_creation_input_tokens"].as_u64().unwrap_or(0) == 0;
+                *calls.entry(id.to_owned()).or_insert(true) &= zero;
+            }
+        }
+        for (id, zero) in calls {
+            if !zero {
+                continue;
+            }
+            let mut events = session
+                .usage_events
+                .iter()
+                .filter(|e| e.usage_hash.as_ref() == Some(&id));
+            let event = events.next().expect("zeroed call must be counted");
+            assert!(events.next().is_none());
+            assert_eq!(event.turn_count, 1);
+            assert_eq!(
+                event.input_tokens
+                    + event.output_tokens
+                    + event.cache_read_input_tokens
+                    + event.cache_creation_input_tokens,
+                0
+            );
+            assert!(event.cost_usd.is_none());
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no zeroed Qoder calls checked");
+    eprintln!("Qoder calls without token counts checked: {checked}");
+}
 
 #[test]
 #[ignore]
@@ -98,14 +198,7 @@ fn scan_real_qoder_projects_directory() {
                 !event.timestamp.is_empty(),
                 "usage event must carry a timestamp for bucketing"
             );
-            assert!(
-                event.input_tokens
-                    + event.output_tokens
-                    + event.cache_read_input_tokens
-                    + event.cache_creation_input_tokens
-                    > 0,
-                "usage event must represent a real model call"
-            );
+            assert_eq!(event.turn_count, 1);
         }
         let loaded = provider
             .load_messages(&session.meta.id, &session.meta.source_path)
