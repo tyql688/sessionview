@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::models::{Message, Provider};
 use crate::tool_metadata::{ToolCallFacts, build_tool_metadata};
 
-use super::super::tools::render_tool_output;
+use super::super::tools::{completed_user_content, render_tool_output};
 use super::value_helpers::enrich_existing_tool_message;
 use super::{CodexLine, CodexScanAccum};
 
@@ -38,7 +38,7 @@ impl CodexScanAccum {
             self.warn_completed_item(path, entry, "missing item id");
             return;
         };
-        if !self.seen_completed_items.insert(id.to_string()) {
+        if !Self::register_item(&mut self.seen_completed_items, id, self.messages.len()) {
             return;
         }
         let mut event = item.clone();
@@ -247,8 +247,28 @@ impl CodexScanAccum {
                 });
                 return;
             }
-            // Mirrors of response_item/message/user and top-level compacted.
-            "UserMessage" | "ContextCompaction" => return,
+            "UserMessage" => {
+                let pending = self.pending_user_message.take();
+                let text = completed_user_content(
+                    item,
+                    pending
+                        .as_ref()
+                        .map_or(&[], |p| p.image_segments.as_slice()),
+                    &mut self.embedded_images,
+                );
+                let text = text.or_else(|| pending.as_ref().map(|p| p.content.clone()));
+                if let Some(text) = text {
+                    self.append_user_message(
+                        text,
+                        entry
+                            .timestamp
+                            .clone()
+                            .or_else(|| pending.and_then(|p| p.timestamp)),
+                    );
+                }
+                return;
+            }
+            "ContextCompaction" => return,
             _ => {
                 self.warn_completed_item(path, entry, &format!("unknown item type '{kind}'"));
                 return;

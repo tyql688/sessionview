@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{BufRead, Read};
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::services::tail_reader::open_tail_reader;
 
@@ -49,6 +49,14 @@ pub(super) struct PendingCodexUserMessage {
     pub(super) image_segments: Vec<String>,
 }
 
+struct PendingUsage {
+    timestamp: String,
+    turn_id: Option<String>,
+    counts: CodexRawUsageCounts,
+    total_counts: Option<CodexRawUsageCounts>,
+    service_tier: Option<String>,
+}
+
 /// Per-scan accumulator shared between the full-file and tail-only
 /// Codex parsers. Holds the cross-line state the dispatch loop walks
 /// (parsed messages, call_id → message-index pairing, "first
@@ -64,6 +72,8 @@ pub(super) struct CodexScanAccum {
     usage_start_ordinal: Option<u64>,
     transcript_start_ordinal: Option<u64>,
     target_is_subagent: bool,
+    user_boundaries: Vec<(usize, usize)>,
+    saw_rollback: bool,
     pub(super) messages: Vec<Message>,
     pub(super) usage_events: Vec<UsageEvent>,
     pub(super) first_user_message: Option<String>,
@@ -79,17 +89,13 @@ pub(super) struct CodexScanAccum {
     model_provider: Option<String>,
     pub(super) thread_name: Option<String>,
     pub(super) current_model: Option<String>,
+    pub(super) service_tier: Option<String>,
     /// Every distinct model named by this file (turn_context or resolved
     /// token_count). Lets `scan_lines` backfill usage events that arrived
     /// before the file's first turn_context when the answer is unambiguous.
     pub(super) models_seen: std::collections::BTreeSet<String>,
     /// token_count events with real totals but no resolvable model yet.
-    pub(super) pending_unresolved_usage: Vec<(
-        String,
-        Option<String>,
-        CodexRawUsageCounts,
-        Option<CodexRawUsageCounts>,
-    )>,
+    pending_unresolved_usage: Vec<PendingUsage>,
     /// Copied parent usage forms a dense burst in legacy fork files. Skip
     /// that burst while priming the cumulative baseline. Typed history and
     /// task boundaries take precedence over this legacy timing check.
@@ -106,8 +112,8 @@ pub(super) struct CodexScanAccum {
         CodexRawUsageCounts,
         Option<CodexRawUsageCounts>,
     )>,
-    seen_completed_items: std::collections::HashSet<String>,
-    seen_assistant_items: std::collections::HashSet<String>,
+    seen_completed_items: std::collections::HashMap<String, usize>,
+    seen_assistant_items: std::collections::HashMap<String, usize>,
     /// Active turn identity from `turn_context`, used to pair the new
     /// token_usage_record channel with its legacy token_count duplicate.
     pub(super) current_turn_id: Option<String>,
@@ -134,6 +140,17 @@ pub(super) struct CodexScanAccum {
 }
 
 impl CodexScanAccum {
+    fn register_item(
+        items: &mut std::collections::HashMap<String, usize>,
+        id: &str,
+        index: usize,
+    ) -> bool {
+        if let std::collections::hash_map::Entry::Vacant(entry) = items.entry(id.to_owned()) {
+            entry.insert(index);
+            return true;
+        }
+        false
+    }
     fn set_history_header(&mut self, header: &super::history::Header) {
         self.owned_session_id = Some(header.id.clone());
         self.usage_start_ordinal = header
@@ -141,6 +158,24 @@ impl CodexScanAccum {
             .or(header.transcript_start_ordinal);
         self.transcript_start_ordinal = header.transcript_start_ordinal;
         self.target_is_subagent = header.is_subagent;
+    }
+
+    fn read_history(
+        history: super::history::ResolvedHistory,
+        path: &Path,
+        discarded_from: Option<u64>,
+    ) -> Option<Self> {
+        let mut accum = Self::new();
+        if let Some(header) = &history.header {
+            accum.set_history_header(header);
+        }
+        if let Some(usage_start) = discarded_from.filter(|&n| n > 0) {
+            accum.usage_start_ordinal = accum.usage_start_ordinal.max(Some(usage_start));
+        }
+        accum.history_segment_headers = history.segment_headers;
+        accum
+            .scan_lines(history.reader, path, discarded_from.is_some())
+            .then_some(accum)
     }
 
     fn new() -> Self {
@@ -151,7 +186,9 @@ impl CodexScanAccum {
             usage_start_ordinal: None,
             transcript_start_ordinal: None,
             target_is_subagent: false,
+            user_boundaries: Vec::new(),
             embedded_images: Default::default(),
+            saw_rollback: false,
             messages: Vec::new(),
             usage_events: Vec::new(),
             first_user_message: None,
@@ -165,14 +202,15 @@ impl CodexScanAccum {
             model_provider: None,
             thread_name: None,
             current_model: None,
+            service_tier: None,
             models_seen: std::collections::BTreeSet::new(),
             pending_unresolved_usage: Vec::new(),
             replay_usage_skip: false,
             replay_last_timestamp_ms: None,
             previous_token_totals: None,
             seen_token_events: std::collections::HashSet::new(),
-            seen_completed_items: std::collections::HashSet::new(),
-            seen_assistant_items: std::collections::HashSet::new(),
+            seen_completed_items: std::collections::HashMap::new(),
+            seen_assistant_items: std::collections::HashMap::new(),
             current_turn_id: None,
             unmatched_token_count_usage: std::collections::HashMap::new(),
             unmatched_token_usage_records: std::collections::HashMap::new(),
@@ -238,9 +276,30 @@ impl CodexScanAccum {
     /// the messages / tool-call pairings / first-occurrence trackers it
     /// observes. Called by both `parse_session_file` (full-file) and
     /// `parse_session_tail` (mmap-seeked) — they share the same loop body.
-    fn scan_lines<R: BufRead>(&mut self, reader: R, path: &Path) -> bool {
+    fn scan_lines<R: BufRead>(&mut self, reader: R, path: &Path, usage_only: bool) -> bool {
         let stats =
             crate::provider::util::for_each_jsonl_record(reader, path, |_, entry: CodexLine| {
+                // Discarded transcripts need model, ownership, and cumulative-usage boundaries only.
+                if usage_only {
+                    let payload_type = entry
+                        .payload
+                        .as_ref()
+                        .and_then(|payload| payload["type"].as_str());
+                    let relevant = match entry.line_type.as_str() {
+                        "response_item" => {
+                            self.skipping_fork_context
+                                && payload_type == Some("function_call_output")
+                        }
+                        "event_msg" => matches!(
+                            payload_type,
+                            Some("token_count" | "task_started" | "thread_settings_applied")
+                        ),
+                        _ => true,
+                    };
+                    if !relevant {
+                        return ControlFlow::Continue(());
+                    }
+                }
                 self.scan_line(&entry, path);
                 ControlFlow::Continue(())
             });
@@ -258,12 +317,23 @@ impl CodexScanAccum {
         if !pending.is_empty() {
             if self.models_seen.len() == 1 {
                 let model = self.models_seen.iter().next().cloned().unwrap_or_default();
-                for (timestamp, turn_id, counts, total_counts) in pending {
-                    let key = (timestamp.clone(), model.clone(), counts, total_counts);
+                for pending in pending {
+                    let key = (
+                        pending.timestamp.clone(),
+                        model.clone(),
+                        pending.counts,
+                        pending.total_counts,
+                    );
                     if !self.seen_token_events.insert(key) {
                         continue;
                     }
-                    self.ingest_token_count_usage(&timestamp, model.clone(), counts, turn_id);
+                    self.ingest_token_count_usage(
+                        &pending.timestamp,
+                        model.clone(),
+                        pending.counts,
+                        pending.turn_id,
+                        pending.service_tier,
+                    );
                 }
             } else {
                 self.unresolved_usage_event_count = self
@@ -308,12 +378,8 @@ impl CodexScanAccum {
     /// capture the active model name. No control flow beyond the flush
     /// and field updates.
     fn handle_turn_context(&mut self, payload: &Value) {
-        flush_pending_user_message(
-            &mut self.pending_user_message,
-            &mut self.messages,
-            &mut self.content_parts,
-            &mut self.first_user_message,
-        );
+        self.update_service_tier(payload);
+        self.flush_pending_user_message();
         self.begin_usage_turn(payload.get("turn_id").and_then(Value::as_str));
         // Extract actual self.model name (e.g. "gpt-5.4") from turn_context
         if let Some(m) = payload.get("model").and_then(|v| v.as_str())
@@ -329,116 +395,90 @@ impl CodexScanAccum {
 }
 
 impl CodexProvider {
-    pub fn parse_session_file(&self, path: &PathBuf) -> Option<ParsedSession> {
-        self.parse_session_file_with_index(path, &self.load_session_index())
+    pub fn parse_session_file(&self, path: &Path) -> Option<ParsedSession> {
+        let catalog = super::history::Catalog::for_file(self, path)
+            .map_err(|e| log::warn!("cannot resolve Codex history '{}': {e:#}", path.display()))
+            .ok()?;
+        self.parse_session_file_with_index(path, &self.load_session_index(), &catalog)
     }
 
     /// Full-file parse with a pre-loaded `session_index.jsonl` title map
     /// (session id → thread name), so batch scans read the index once
     /// instead of per file.
-    pub(crate) fn parse_session_file_with_index(
+    pub(super) fn parse_session_file_with_index(
         &self,
-        path: &PathBuf,
+        path: &Path,
         index_titles: &std::collections::HashMap<String, String>,
+        catalog: &super::history::Catalog,
     ) -> Option<ParsedSession> {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) => {
-                log::warn!("failed to open Codex session '{}': {error}", path.display());
-                return None;
+        let history = catalog
+            .open_reader(path)
+            .map_err(|e| log::warn!("cannot open Codex history '{}': {e:#}", path.display()))
+            .ok()?;
+        let file_size = history.metadata.len();
+        let source_mtime = catalog
+            .source_stamp(path, &history.metadata)
+            .map_err(|e| log::warn!("cannot read Codex source state '{}': {e:#}", path.display()))
+            .ok()?;
+        let discarded = catalog.discarded_usage(path, &history);
+        let mut accum = CodexScanAccum::read_history(history, path, None)?;
+        if !discarded.is_empty() {
+            let mut seen: std::collections::HashSet<_> = accum
+                .usage_events
+                .iter()
+                .filter_map(|e| e.usage_hash.clone())
+                .collect();
+            for (other, start) in discarded {
+                let prior = catalog.open_reader(&other).and_then(|history| {
+                    CodexScanAccum::read_history(history, &other, Some(start))
+                        .ok_or_else(|| anyhow::anyhow!("unreadable usage records"))
+                });
+                let prior = match prior {
+                    Ok(prior) => prior,
+                    Err(error) => {
+                        log::warn!(
+                            "cannot read discarded Codex usage in '{}': {error:#}",
+                            other.display()
+                        );
+                        accum.parse_warning_count = accum.parse_warning_count.saturating_add(1);
+                        continue;
+                    }
+                };
+                accum.parse_warning_count = accum
+                    .parse_warning_count
+                    .saturating_add(prior.parse_warning_count);
+                accum
+                    .usage_events
+                    .extend(prior.usage_events.into_iter().filter(|e| {
+                        e.usage_hash
+                            .as_ref()
+                            .is_none_or(|key| seen.insert(key.clone()))
+                    }));
             }
-        };
-        let metadata = match file.metadata() {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                log::warn!(
-                    "failed to read Codex session metadata '{}': {error}",
-                    path.display()
-                );
-                return None;
-            }
-        };
-        let file_size = metadata.len();
-
-        let history = match super::history::open_reader(self, path, file, file_size) {
-            Ok(history) => history,
-            Err(error) => {
-                log::warn!(
-                    "cannot resolve Codex history '{}': {error:#}",
-                    path.display()
-                );
-                return None;
-            }
-        };
-        // Two Codex subagent JSONL layouts the parser has to handle.
-        // `skipping_fork_context` drops the parent's forked history so
-        // it doesn't leak into the subagent view:
-        //   legacy: [sub_meta, parent_meta, ...parent_context...,
-        //            function_call_output("newly spawned agent"), sub_turn]
-        //   newer:  [sub_meta, parent_meta, ...sanitized_parent_history...,
-        //            task_started(sub_turn), turn_context, sub_turn]
-        //     The newer layout no longer carries the "newly spawned"
-        //     textual marker; the fork boundary is the first
-        //     `event_msg.task_started` whose `started_at` is at or
-        //     after the subagent's own `session_meta.timestamp`.
-        let mut accum = CodexScanAccum::new();
-        if let Some(header) = &history.header {
-            accum.set_history_header(header);
-        }
-        accum.history_segment_headers = history.segment_headers;
-        if !accum.scan_lines(history.reader, path) {
-            return None;
         }
 
-        // Hoist accumulator fields back to locals so the existing post-loop
-        // finalization (title, project_path, content_text, meta assembly)
-        // reads exactly like the pre-refactor code did.
+        accum.flush_pending_user_message();
         let CodexScanAccum {
-            mut messages,
+            messages,
             usage_events,
-            mut first_user_message,
+            first_user_message,
             first_timestamp,
             last_timestamp,
-            mut content_parts,
+            content_parts,
             session_id,
             cwd,
-            call_id_map: _,
             model,
             model_provider,
             thread_name,
-            current_model: _,
-            models_seen: _,
-            pending_unresolved_usage: _,
-            replay_usage_skip: _,
-            replay_last_timestamp_ms: _,
-            previous_token_totals: _,
-            seen_token_events: _,
-            seen_completed_items: _,
-            seen_assistant_items: _,
-            current_turn_id: _,
-            unmatched_token_count_usage: _,
-            unmatched_token_usage_records: _,
-            seen_token_usage_record_ids: _,
             cc_version,
             git_branch,
             is_sidechain,
             parent_id,
             agent_nickname,
-            mut pending_user_message,
             skipping_fork_context,
-            subagent_start_seconds: _,
-            unmatched_tool_event_count: _,
-            unresolved_usage_event_count: _,
             parse_warning_count,
             ..
         } = accum;
-
-        flush_pending_user_message(
-            &mut pending_user_message,
-            &mut messages,
-            &mut content_parts,
-            &mut first_user_message,
-        );
 
         if skipping_fork_context && is_sidechain {
             log::warn!(
@@ -447,7 +487,7 @@ impl CodexProvider {
             );
         }
 
-        if messages.is_empty() {
+        if messages.is_empty() && usage_events.is_empty() {
             return None;
         }
 
@@ -514,17 +554,9 @@ impl CodexProvider {
             parse_warning_count,
             child_session_ids: Vec::new(),
             usage_events,
-            source_mtime: source_mtime_epoch_seconds(&metadata),
+            source_mtime,
         })
     }
-}
-
-fn source_mtime_epoch_seconds(metadata: &std::fs::Metadata) -> i64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(crate::provider::system_time_to_epoch_seconds)
-        .unwrap_or(0)
 }
 
 /// Seed a partial tail parse from the nearest preceding turn context. Current
@@ -659,18 +691,13 @@ pub(crate) fn parse_session_tail(path: &Path, target_messages: usize) -> Option<
     // Codex process may append another record while this reader is active;
     // consuming beyond the captured size would reintroduce a partial-line race.
     let stable_tail_bytes = window.file_size.saturating_sub(window.start_offset);
-    if !accum.scan_lines(reader.take(stable_tail_bytes), path) {
+    if !accum.scan_lines(reader.take(stable_tail_bytes), path, false) {
         return None;
     }
 
-    flush_pending_user_message(
-        &mut accum.pending_user_message,
-        &mut accum.messages,
-        &mut accum.content_parts,
-        &mut accum.first_user_message,
-    );
+    accum.flush_pending_user_message();
 
-    if accum.messages.is_empty() {
+    if (!window.covers_whole_file && accum.saw_rollback) || accum.messages.is_empty() {
         log::debug!(
             "Codex tail parse produced no messages for '{}'; falling back to full parse",
             path.display()
@@ -694,55 +721,54 @@ pub(crate) fn parse_session_tail(path: &Path, target_messages: usize) -> Option<
     })
 }
 
-pub(super) fn append_user_message(
-    messages: &mut Vec<Message>,
-    content_parts: &mut Vec<String>,
-    first_user_message: &mut Option<String>,
-    content: String,
-    timestamp: Option<String>,
-) {
-    let content = omit_base64_image_sources(&content);
-    if content.is_empty() {
-        return;
+impl CodexScanAccum {
+    fn append_user_message(&mut self, content: String, timestamp: Option<String>) {
+        let content = omit_base64_image_sources(&content);
+        if content.is_empty() {
+            return;
+        }
+        let normalized = strip_inline_image_sources(&content);
+        if is_system_content(normalized.trim_start()) {
+            return;
+        }
+        self.user_boundaries
+            .push((self.messages.len(), self.content_parts.len()));
+        if self.first_user_message.is_none() {
+            self.first_user_message = Some(normalized.clone());
+        }
+        if !normalized.is_empty() {
+            self.content_parts.push(normalized);
+        }
+        self.messages.push(Message {
+            timestamp,
+            ..Message::user(content)
+        });
     }
 
-    let normalized_text = strip_inline_image_sources(&content);
-    let trimmed = normalized_text.trim_start();
-    if is_system_content(trimmed) {
-        return;
+    fn flush_pending_user_message(&mut self) {
+        if let Some(pending) = self.pending_user_message.take() {
+            self.append_user_message(pending.content, pending.timestamp);
+        }
     }
 
-    if first_user_message.is_none() {
-        *first_user_message = Some(normalized_text.clone());
+    fn rollback(&mut self, turns: usize) {
+        self.flush_pending_user_message();
+        let retain = self.user_boundaries.len().saturating_sub(turns);
+        if let Some(&(messages, content)) = self.user_boundaries.get(retain) {
+            self.messages.truncate(messages);
+            self.content_parts.truncate(content);
+            self.user_boundaries.truncate(retain);
+            if retain == 0 {
+                self.first_user_message = None;
+            }
+            self.call_id_map.truncate(messages);
+            self.seen_completed_items
+                .retain(|_, index| *index < messages);
+            self.seen_assistant_items
+                .retain(|_, index| *index < messages);
+        }
+        self.saw_rollback |= turns > 0;
     }
-
-    if !normalized_text.is_empty() {
-        content_parts.push(normalized_text);
-    }
-
-    messages.push(Message {
-        timestamp,
-        ..Message::user(content)
-    });
-}
-
-pub(super) fn flush_pending_user_message(
-    pending_user_message: &mut Option<PendingCodexUserMessage>,
-    messages: &mut Vec<Message>,
-    content_parts: &mut Vec<String>,
-    first_user_message: &mut Option<String>,
-) {
-    let Some(pending) = pending_user_message.take() else {
-        return;
-    };
-
-    append_user_message(
-        messages,
-        content_parts,
-        first_user_message,
-        pending.content,
-        pending.timestamp,
-    );
 }
 
 #[cfg(test)]

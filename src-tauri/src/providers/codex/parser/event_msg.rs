@@ -18,7 +18,7 @@ use super::value_helpers::{
     codex_image_generation_result, codex_mcp_tool_call_event_result, codex_patch_event_result,
     dynamic_tool_input, dynamic_tool_result, enrich_existing_tool_message, push_system_event,
 };
-use super::{CodexLine, CodexScanAccum, append_user_message, flush_pending_user_message};
+use super::{CodexLine, CodexScanAccum, PendingUsage};
 
 impl CodexScanAccum {
     /// Handle one `token_count` event. Also called while the fork-context
@@ -91,12 +91,13 @@ impl CodexScanAccum {
                     // Defer instead of dropping: scan_lines backfills
                     // these once the file's model is known.
                     match entry.timestamp.as_ref() {
-                        Some(ts) => self.pending_unresolved_usage.push((
-                            ts.clone(),
-                            self.current_turn_id.clone(),
-                            usage_counts,
-                            self.previous_token_totals,
-                        )),
+                        Some(ts) => self.pending_unresolved_usage.push(PendingUsage {
+                            timestamp: ts.clone(),
+                            turn_id: self.current_turn_id.clone(),
+                            counts: usage_counts,
+                            total_counts: self.previous_token_totals,
+                            service_tier: self.service_tier.clone(),
+                        }),
                         None => {
                             self.unresolved_usage_event_count =
                                 self.unresolved_usage_event_count.saturating_add(1);
@@ -125,6 +126,7 @@ impl CodexScanAccum {
                     resolved_model.clone(),
                     usage_counts,
                     self.current_turn_id.clone(),
+                    self.service_tier.clone(),
                 );
             }
             self.current_model = Some(resolved_model);
@@ -146,6 +148,7 @@ impl CodexScanAccum {
                 }
             }
             "thread_settings_applied" => {
+                self.update_service_tier(&payload["thread_settings"]);
                 if let Some(model) = payload
                     .pointer("/thread_settings/model")
                     .and_then(Value::as_str)
@@ -184,27 +187,22 @@ impl CodexScanAccum {
                     .timestamp
                     .clone()
                     .or_else(|| pending.and_then(|message| message.timestamp));
-                let built_content = build_codex_user_message(payload, &response_image_segments);
+                let built_content = build_codex_user_message(
+                    payload,
+                    &response_image_segments,
+                    &mut self.embedded_images,
+                );
                 let content = if built_content.is_empty() {
                     fallback_content.unwrap_or_default()
                 } else {
                     built_content
                 };
-                append_user_message(
-                    &mut self.messages,
-                    &mut self.content_parts,
-                    &mut self.first_user_message,
-                    content,
-                    timestamp,
-                );
+                self.append_user_message(content, timestamp);
             }
             "item_completed" => {
-                flush_pending_user_message(
-                    &mut self.pending_user_message,
-                    &mut self.messages,
-                    &mut self.content_parts,
-                    &mut self.first_user_message,
-                );
+                if payload.pointer("/item/type").and_then(Value::as_str) != Some("UserMessage") {
+                    self.flush_pending_user_message();
+                }
                 self.handle_completed_item(entry, payload, path);
             }
             "thread_name_updated" => {
@@ -235,6 +233,19 @@ impl CodexScanAccum {
                     entry.timestamp.clone(),
                     format!("[error] {detail}"),
                 );
+            }
+            "task_complete" => {
+                if let Some(message) = payload
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    push_system_event(
+                        &mut self.messages,
+                        entry.timestamp.clone(),
+                        format!("[turn_failed] {message}"),
+                    );
+                }
             }
             "turn_aborted" => {
                 let reason = payload
@@ -699,10 +710,16 @@ impl CodexScanAccum {
                 );
             }
             "thread_rolled_back" => {
-                let turns = payload
+                let Some(turns) = payload
                     .get("num_turns")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                    .and_then(|n| usize::try_from(n).ok())
+                else {
+                    self.parse_warning_count = self.parse_warning_count.saturating_add(1);
+                    log::warn!("invalid Codex rollback count in '{}'", path.display());
+                    return;
+                };
+                self.rollback(turns);
                 push_system_event(
                     &mut self.messages,
                     entry.timestamp.clone(),
@@ -742,12 +759,7 @@ impl CodexScanAccum {
                 enrich_existing_tool_message(message, payload.clone(), None, Some("completed"));
             }
             _ => {
-                flush_pending_user_message(
-                    &mut self.pending_user_message,
-                    &mut self.messages,
-                    &mut self.content_parts,
-                    &mut self.first_user_message,
-                );
+                self.flush_pending_user_message();
             }
         }
     }

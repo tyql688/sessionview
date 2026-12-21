@@ -47,8 +47,7 @@ fn fixture() -> (TempDir, CodexProvider, PathBuf, PathBuf) {
         "rollout-2026-09-01T00-00-00-{THREAD_ID}_{SEGMENT_ID}.jsonl"
     ));
     let prefix = rows(0, None, "retained history");
-    // A discarded branch after the retained boundary must not leak into the
-    // new timeline or token totals.
+    // The discarded tail contributes usage while the timeline follows the retained boundary.
     fs::write(
         &root,
         format!("{prefix}{}", rows(4, None, "discarded branch")),
@@ -77,14 +76,14 @@ fn pagination_preserves_prefix_and_continuation_once_across_scans_and_loads() {
         session.meta.file_size_bytes,
         fs::metadata(&leaf).unwrap().len()
     );
-    assert_eq!(session.usage_events.len(), 2);
+    assert_eq!(session.usage_events.len(), 3);
     assert_eq!(
         session
             .usage_events
             .iter()
             .map(|event| event.input_tokens)
             .sum::<u64>(),
-        120
+        180
     );
     assert!(session.content_text.contains("retained history"));
     assert!(session.content_text.contains("new history"));
@@ -109,6 +108,48 @@ fn pagination_preserves_prefix_and_continuation_once_across_scans_and_loads() {
         .load_messages(&session.meta.id, &session.meta.source_path)
         .unwrap();
     assert_eq!(loaded.messages.len(), session.messages.len());
+}
+
+#[test]
+fn discarded_file_append_refreshes_spend_and_deduplicates_response_ids() {
+    use std::io::Write;
+    let (_home, provider, root, leaf) = fixture();
+    let record = |ordinal, id: &str| {
+        json!({"timestamp":"2026-09-01T01:00:00Z","ordinal":ordinal,
+        "type":"token_usage_record","payload":{"thread_id":THREAD_ID,"turn_id":"turn-4","response_id":id,
+        "model":"model-test","usage":{"input_tokens":13,"output_tokens":7,"total_tokens":20}}})
+    };
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&leaf).unwrap(),
+        "{}",
+        record(8, "shared")
+    )
+    .unwrap();
+    let first = provider.scan_all().unwrap().pop().unwrap();
+    let known = HashMap::from([(
+        first.meta.source_path.clone(),
+        SourceState {
+            session_ids: vec![first.meta.id.clone()],
+            size: first.meta.file_size_bytes,
+            mtime: first.source_mtime,
+            title: Some(first.meta.title.clone()),
+        },
+    )]);
+    let mut file = fs::OpenOptions::new().append(true).open(root).unwrap();
+    writeln!(file, "{}\n{}", record(8, "shared"), record(9, "discarded")).unwrap();
+    let refreshed = provider
+        .scan_incremental(&known)
+        .unwrap()
+        .parsed
+        .pop()
+        .unwrap();
+    assert_eq!(refreshed.usage_events.len(), first.usage_events.len() + 1);
+    assert_eq!(refreshed.content_text, first.content_text);
+    assert_ne!(refreshed.source_mtime, first.source_mtime);
+    let loaded = provider
+        .load_messages(THREAD_ID, &refreshed.meta.source_path)
+        .unwrap();
+    assert_eq!(loaded.token_totals.input_tokens, 206);
 }
 
 #[test]
@@ -149,9 +190,9 @@ fn compressed_pagination_preserves_decoded_boundaries_and_physical_sizes() {
         let loaded = provider
             .load_messages(THREAD_ID, &session.meta.source_path)
             .unwrap();
-        assert_eq!(loaded.token_totals.input_tokens, 120);
-        assert_eq!(loaded.token_totals.cache_read_tokens, 80);
-        assert_eq!(loaded.token_totals.output_tokens, 20);
+        assert_eq!(loaded.token_totals.input_tokens, 180);
+        assert_eq!(loaded.token_totals.cache_read_tokens, 120);
+        assert_eq!(loaded.token_totals.output_tokens, 30);
         assert!(super::super::parser::parse_session_tail(&leaf, 100).is_none());
         let known = HashMap::from([(
             session.meta.source_path.clone(),
@@ -208,7 +249,7 @@ fn pagination_revert_resolves_physical_rollout_id_and_preserves_logical_thread()
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].meta.id, THREAD_ID);
     assert_eq!(Path::new(&sessions[0].meta.source_path), next.as_path());
-    assert_eq!(sessions[0].usage_events.len(), 3);
+    assert_eq!(sessions[0].usage_events.len(), 4);
     assert!(sessions[0].content_text.contains("retained history"));
     assert!(sessions[0].content_text.contains("new history"));
     assert!(sessions[0].content_text.contains("third segment"));
@@ -380,7 +421,10 @@ fn same_second_replacement_uses_physical_uuid_order_independent_of_input_order()
         vec![root.clone(), leaf.clone()],
         vec![leaf.clone(), root.clone()],
     ] {
-        assert_eq!(leaf_paths(paths).unwrap(), vec![leaf.clone()]);
+        assert_eq!(
+            Catalog::read(paths).unwrap().leaves().unwrap(),
+            vec![leaf.clone()]
+        );
     }
 }
 
@@ -409,7 +453,7 @@ fn duplicate_nonstandard_filenames_remain_an_explicit_error() {
     let two = home.path().join("two.jsonl");
     fs::write(&one, rows(0, None, "one")).unwrap();
     fs::write(&two, rows(0, None, "two")).unwrap();
-    assert!(leaf_paths(vec![one, two]).is_err());
+    assert!(Catalog::read(vec![one, two]).unwrap().leaves().is_err());
 }
 
 #[test]
@@ -478,7 +522,7 @@ fn continuation_keeps_retained_cumulative_baseline_for_snapshots_and_deltas() {
         }
         fs::write(&leaf, rewritten).unwrap();
         let parsed = provider.parse_session_file(&leaf).unwrap();
-        let expected = if cumulative_only { 2 } else { 1 };
+        let expected = if cumulative_only { 3 } else { 2 };
         assert_eq!(parsed.usage_events.len(), expected);
         assert_eq!(
             parsed

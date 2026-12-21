@@ -39,6 +39,8 @@ impl TokenStatRow {
 /// A normalized out-of-band usage event. Input and cache components are disjoint.
 #[derive(Clone, Debug)]
 pub struct UsageEvent {
+    /// Service tier recorded for this Codex response.
+    pub codex_service_tier: Option<String>,
     pub timestamp: String,
     pub model: String,
     /// Provider model calls represented by this aggregate event.
@@ -119,14 +121,21 @@ pub fn compute_token_stats_from_usage_events(
                 pricing::RecordedCost::Reported(usd)
             }
         });
-        let cost = pricing::resolve_cost(
+        let cost = pricing::resolve_request_cost(
             recorded,
             pricing_catalog,
             &entry.model,
-            event.input_tokens,
-            event.output_tokens,
-            event.cache_read_input_tokens,
-            event.cache_creation_input_tokens,
+            TokenTotals {
+                input_tokens: event.input_tokens,
+                output_tokens: event.output_tokens,
+                cache_read_tokens: event.cache_read_input_tokens,
+                cache_write_tokens: event.cache_creation_input_tokens,
+            },
+            if parsed.meta.provider == crate::models::Provider::Codex {
+                pricing::RequestBilling::Codex(event.codex_service_tier.as_deref())
+            } else {
+                pricing::RequestBilling::Standard
+            },
         );
         entry.add_cost(cost.usd, cost.source, event.turn_count);
     }

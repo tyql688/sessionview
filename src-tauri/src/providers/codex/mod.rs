@@ -13,7 +13,6 @@ use std::collections::{HashMap, HashSet};
 use crate::models::Provider;
 use crate::provider::{
     LoadedSession, ParsedSession, ProviderError, ScanOutcome, SessionProvider, SourceState,
-    partition_files_by_freshness,
 };
 
 pub(crate) struct Descriptor;
@@ -34,7 +33,7 @@ impl crate::provider::ProviderDescriptor for Descriptor {
         "codex"
     }
     fn parser_revision(&self) -> Option<&'static str> {
-        Some("9")
+        Some("11")
     }
 }
 
@@ -177,58 +176,49 @@ impl SessionProvider for CodexProvider {
     }
 
     fn scan_all(&self) -> Result<Vec<ParsedSession>, ProviderError> {
-        let files = history::leaf_paths(self.collect_jsonl_files()).map_err(|error| {
-            ProviderError::Parse(format!("Codex history resolution failed: {error:#}"))
-        })?;
-        if files.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let index_titles = self.load_session_index();
-        let sessions: Vec<ParsedSession> = files
-            .par_iter()
-            .filter_map(|path| self.parse_session_file_with_index(path, &index_titles))
-            .collect();
-
-        Ok(sessions)
+        self.scan_incremental(&HashMap::new())
+            .map(|outcome| outcome.parsed)
     }
 
     fn scan_incremental(
         &self,
         known: &HashMap<String, SourceState>,
     ) -> Result<ScanOutcome, ProviderError> {
-        let files = history::leaf_paths(self.collect_jsonl_files()).map_err(|error| {
+        let resolve_error = |error: anyhow::Error| {
             ProviderError::Parse(format!("Codex history resolution failed: {error:#}"))
-        })?;
+        };
+        let catalog = history::Catalog::read(self.collect_jsonl_files()).map_err(resolve_error)?;
+        let leaves = catalog.leaves().map_err(resolve_error)?;
         let index_titles = self.load_session_index();
-        let (mut to_parse, mut unchanged_source_paths) = partition_files_by_freshness(files, known);
-        // A rename only rewrites `session_index.jsonl` — the rollout file
-        // itself keeps its (size, mtime). Promote unchanged files whose
-        // stored provider-derived title disagrees with the index so the
-        // new name lands; user-customized titles carry `title: None` and
-        // are never promoted (upsert preserves them anyway).
-        unchanged_source_paths.retain(|path_str| {
-            let id = match history::read_header(Path::new(path_str)) {
-                Ok(Some(header)) => Some(header.id),
-                Ok(None) => session_uuid_from_filename(path_str),
-                Err(error) => {
-                    log::warn!("cannot read Codex source identity '{path_str}': {error:#}");
-                    to_parse.push(PathBuf::from(path_str));
-                    return false;
+        let mut to_parse = Vec::new();
+        let mut unchanged_source_paths = Vec::new();
+        for path in leaves {
+            let key = path.to_string_lossy();
+            if let Some(state) = known.get(key.as_ref()) {
+                let metadata = std::fs::metadata(&path).map_err(|e| resolve_error(e.into()))?;
+                let title_changed = catalog
+                    .thread_id(&path)
+                    .map(str::to_owned)
+                    .or_else(|| session_uuid_from_filename(&key))
+                    .and_then(|id| index_titles.get(&id))
+                    .zip(state.title.as_ref())
+                    .is_some_and(|(index, stored)| index != stored);
+                if !title_changed
+                    && state.size == metadata.len()
+                    && state.mtime
+                        == catalog
+                            .source_stamp(&path, &metadata)
+                            .map_err(resolve_error)?
+                {
+                    unchanged_source_paths.push(key.into_owned());
+                    continue;
                 }
-            };
-            let stale = id
-                .and_then(|id| index_titles.get(&id))
-                .zip(known.get(path_str).and_then(|state| state.title.as_ref()))
-                .is_some_and(|(index_title, stored_title)| index_title != stored_title);
-            if stale {
-                to_parse.push(PathBuf::from(path_str.as_str()));
             }
-            !stale
-        });
-        let parsed: Vec<ParsedSession> = to_parse
+            to_parse.push(path);
+        }
+        let parsed = to_parse
             .par_iter()
-            .filter_map(|path| self.parse_session_file_with_index(path, &index_titles))
+            .filter_map(|path| self.parse_session_file_with_index(path, &index_titles, &catalog))
             .collect();
         Ok(ScanOutcome {
             parsed,

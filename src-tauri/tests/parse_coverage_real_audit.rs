@@ -135,6 +135,7 @@ fn audit_codex_token_usage_materialization(sessions: &[ParsedSession], roots: &[
     let mut logical_ids = HashSet::new();
     let mut inherited_only_ids = HashSet::new();
     let mut physical_count = 0;
+    let mut physical_by_thread = HashMap::<String, Vec<(PathBuf, Option<u64>)>>::new();
     for path in catalog.values().flatten() {
         let mut reader = BufReader::new(reference_reader(path, None).unwrap());
         let mut first = String::new();
@@ -144,6 +145,14 @@ fn audit_codex_token_usage_materialization(sessions: &[ParsedSession], roots: &[
             .pointer("/payload/id")
             .and_then(Value::as_str)
             .unwrap();
+        let own_start = header
+            .pointer("/payload/forked_from_ordinal_exclusive")
+            .or_else(|| header.pointer("/payload/subagent_history_start_ordinal"))
+            .and_then(Value::as_u64);
+        physical_by_thread
+            .entry(id.to_owned())
+            .or_default()
+            .push((path.clone(), own_start));
         if !parsed_ids.contains(id) {
             // A spawned rollout may contain only its inherited prefix, with
             // its own transcript starting immediately after EOF.
@@ -215,7 +224,6 @@ fn audit_codex_token_usage_materialization(sessions: &[ParsedSession], roots: &[
                 continue;
             }
         };
-        let mut seen_response_ids = HashSet::new();
         for line in content.lines() {
             let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -246,6 +254,39 @@ fn audit_codex_token_usage_materialization(sessions: &[ParsedSession], roots: &[
                     *missing_tools.entry(kind.to_string()).or_default() += 1;
                 }
             }
+        }
+        // Messages follow the retained history. Actual requests belong to every physical segment of this thread.
+        let mut accounting = std::borrow::Cow::Borrowed(content.as_str());
+        let physical = physical_by_thread.get_mut(&session.meta.id).unwrap();
+        if physical.len() > 1 {
+            physical.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut records = String::new();
+            for (path, start) in physical {
+                let limit = (path == Path::new(&session.meta.source_path))
+                    .then_some(session.meta.file_size_bytes);
+                for line in BufReader::new(reference_reader(path, limit).unwrap()).lines() {
+                    let line = line.unwrap();
+                    let row: Value = serde_json::from_str(&line).unwrap();
+                    if start.is_some_and(|s| row["ordinal"].as_u64().is_none_or(|n| n < s)) {
+                        continue;
+                    }
+                    if row["type"] == "token_usage_record"
+                        || row.pointer("/payload/type").and_then(Value::as_str)
+                            == Some("token_count")
+                    {
+                        records.push_str(&line);
+                        records.push('\n');
+                    }
+                }
+            }
+            accounting = std::borrow::Cow::Owned(records);
+        }
+        let mut seen_response_ids = HashSet::new();
+        for line in accounting.lines() {
+            let Ok(row) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let row_type = row.get("type").and_then(Value::as_str);
             if row_type != Some("token_usage_record") {
                 continue;
             }
@@ -305,7 +346,7 @@ fn audit_codex_token_usage_materialization(sessions: &[ParsedSession], roots: &[
                 );
             }
         }
-        if audit_complete_codex_response_totals(session, &content) {
+        if audit_complete_codex_response_totals(session, &accounting) {
             reconciled_sessions += 1;
         }
         if audit_fresh_codex_child_totals(session, &content) {

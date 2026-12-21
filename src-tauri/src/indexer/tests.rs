@@ -521,6 +521,7 @@ fn usage_events_dedup_same_hash_across_sessions() {
             cache_read_input_tokens: 25,
             cache_creation_input_tokens: 0,
             usage_hash: Some("shared-call".into()),
+            codex_service_tier: None,
             cost_is_estimate: false,
             cost_usd: None,
         });

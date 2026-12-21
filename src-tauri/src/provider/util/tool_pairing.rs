@@ -21,6 +21,10 @@ pub(crate) struct ToolCallPairer {
 }
 
 impl ToolCallPairer {
+    /// Drop call IDs whose messages were removed from the transcript.
+    pub(crate) fn truncate(&mut self, message_count: usize) {
+        self.by_call_id.retain(|_, index| *index < message_count);
+    }
     /// Remember that the tool call identified by `call_id` lives at
     /// message index `idx`. A `None` call_id is a no-op — the result
     /// can never be paired, callers keep their own fallback.

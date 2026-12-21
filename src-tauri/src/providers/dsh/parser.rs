@@ -288,6 +288,7 @@ impl ParseState {
                 cache_read_input_tokens: u64::from(usage.cache_read_input_tokens),
                 cache_creation_input_tokens: u64::from(usage.cache_creation_input_tokens),
                 usage_hash: None,
+                codex_service_tier: None,
                 cost_is_estimate: false,
                 cost_usd: None,
             }),

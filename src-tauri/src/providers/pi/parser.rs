@@ -460,6 +460,7 @@ fn extract_usage_events(
             // Pi calculates this locally from model rates (including in the
             // CommandCode extension). Missing rates also produce zero;
             // it is an estimate, not a service-reported bill.
+            codex_service_tier: None,
             cost_is_estimate: true,
             cost_usd: usage.cost.as_ref().map(|c| c.total),
         });

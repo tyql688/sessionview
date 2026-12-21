@@ -16,7 +16,7 @@ use super::value_helpers::{
     codex_call_id, codex_content_items_text, codex_image_generation_input, codex_tool_input_value,
     codex_tool_result_value, enrich_existing_tool_message, push_system_event,
 };
-use super::{CodexLine, CodexScanAccum, PendingCodexUserMessage, flush_pending_user_message};
+use super::{CodexLine, CodexScanAccum, PendingCodexUserMessage};
 
 impl CodexScanAccum {
     /// Handle a `response_item` line. `return` means skip the line: this is
@@ -31,12 +31,7 @@ impl CodexScanAccum {
         }
 
         if !(item_type == "message" && role_str == "user") {
-            flush_pending_user_message(
-                &mut self.pending_user_message,
-                &mut self.messages,
-                &mut self.content_parts,
-                &mut self.first_user_message,
-            );
+            self.flush_pending_user_message();
         }
 
         match item_type {
@@ -45,11 +40,22 @@ impl CodexScanAccum {
                 // share the response id, in either arrival order.
                 if role_str == "assistant"
                     && let Some(id) = payload.get("id").and_then(Value::as_str)
-                    && !self.seen_assistant_items.insert(id.to_string())
+                    && !Self::register_item(&mut self.seen_assistant_items, id, self.messages.len())
                 {
                     return;
                 }
-                let text = omit_base64_image_sources(&extract_codex_content(payload));
+                let mut image_segments = Vec::new();
+                let text = if role_str == "user"
+                    && let Some(parts) = payload["content"].as_array()
+                {
+                    super::super::tools::extract_codex_array_content(parts, |url| {
+                        let marker = self.embedded_images.image_marker(url);
+                        image_segments.push(marker.clone());
+                        marker
+                    })
+                } else {
+                    omit_base64_image_sources(&extract_codex_content(payload))
+                };
                 let normalized_text = strip_inline_image_sources(&text);
                 let role = match role_str {
                     "user" => MessageRole::User,
@@ -67,13 +73,10 @@ impl CodexScanAccum {
                 }
 
                 if role == MessageRole::User {
-                    let image_segments = extract_image_source_segments(&text);
-                    flush_pending_user_message(
-                        &mut self.pending_user_message,
-                        &mut self.messages,
-                        &mut self.content_parts,
-                        &mut self.first_user_message,
-                    );
+                    if image_segments.is_empty() {
+                        image_segments = extract_image_source_segments(&text);
+                    }
+                    self.flush_pending_user_message();
                     self.pending_user_message = Some(PendingCodexUserMessage {
                         content: text,
                         timestamp: entry.timestamp.clone(),
@@ -95,6 +98,22 @@ impl CodexScanAccum {
                     model: msg_model,
                     ..Message::new(role, text)
                 });
+            }
+            "configuration_update" => {
+                if let Some(effort) = payload.pointer("/reasoning/effort").and_then(Value::as_str) {
+                    push_system_event(
+                        &mut self.messages,
+                        entry.timestamp.clone(),
+                        format!("[reasoning_effort] {effort}"),
+                    );
+                } else {
+                    log::warn!(
+                        "unrecognized Codex configuration_update in '{}' at {:?}",
+                        path.display(),
+                        entry.timestamp
+                    );
+                    self.parse_warning_count = self.parse_warning_count.saturating_add(1);
+                }
             }
             "function_call" => {
                 let raw_name = payload

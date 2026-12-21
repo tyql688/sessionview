@@ -36,6 +36,7 @@ impl CodexScanAccum {
             }
             return;
         }
+        self.update_service_tier(payload);
         if let Some(id) = payload.get("id").and_then(|v| v.as_str()) {
             self.session_id = Some(id.to_string());
             self.segment_owns_usage = self

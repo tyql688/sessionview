@@ -27,7 +27,7 @@ pub(crate) fn render_tool_output(output: Option<&Value>) -> RenderedToolOutput {
 pub(crate) fn extract_codex_content(payload: &Value) -> String {
     match payload.get("content") {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(arr)) => extract_codex_array_content(arr),
+        Some(Value::Array(arr)) => extract_codex_array_content(arr, image_source_marker),
         Some(other) => serde_json::to_string(other).unwrap_or_default(),
         None => {
             // Also check for direct "output" field (function_call_output)
@@ -40,7 +40,10 @@ pub(crate) fn extract_codex_content(payload: &Value) -> String {
     }
 }
 
-pub(crate) fn extract_codex_array_content(arr: &[Value]) -> String {
+pub(super) fn extract_codex_array_content(
+    arr: &[Value],
+    mut image: impl FnMut(&str) -> String,
+) -> String {
     let mut parts = Vec::new();
 
     for item in arr {
@@ -49,7 +52,7 @@ pub(crate) fn extract_codex_array_content(arr: &[Value]) -> String {
         match item_type {
             "input_image" => {
                 if let Some(image_url) = item.get("image_url").and_then(|v| v.as_str()) {
-                    parts.push(format!("[Image: source: {image_url}]"));
+                    parts.push(image(image_url));
                 }
             }
             _ => {
@@ -154,33 +157,88 @@ fn is_base64_image_url(value: &str) -> bool {
     value.starts_with("data:image/") && value.contains(";base64,")
 }
 
+/// Completed user items retain local attachment paths and byte-range placeholders in each text block.
+pub(super) fn completed_user_content(
+    item: &Value,
+    mirrored_images: &[String],
+    embedded: &mut crate::provider::EmbeddedImages,
+) -> Option<String> {
+    let parts = item.get("content")?.as_array()?;
+    let mut images = Vec::new();
+    for part in parts {
+        match part["type"].as_str() {
+            Some("local_image") => {
+                let Some(path) = part["path"].as_str() else {
+                    continue;
+                };
+                images.push(local_image_marker(
+                    path,
+                    mirrored_images.get(images.len()),
+                    embedded,
+                ));
+            }
+            Some("image") => {
+                if let Some(url) = part["url"].as_str() {
+                    images.push(embedded.image_marker(url));
+                }
+            }
+            _ => {}
+        }
+    }
+    images.extend(mirrored_images.iter().skip(images.len()).cloned());
+    let mut used = 0;
+    let mut text = Vec::new();
+    for part in parts {
+        if let Some(value) = part.get("text").and_then(Value::as_str) {
+            let (rendered, count) = merge_text_elements_with_image_segments(
+                value,
+                part["text_elements"].as_array(),
+                &images[used..],
+            );
+            used += count;
+            text.push(rendered);
+        }
+    }
+    let mut rendered = text.join("\n");
+    append_image_segments(&mut rendered, &images[used..]);
+    (!rendered.trim().is_empty()).then_some(rendered)
+}
+
 pub(crate) fn build_codex_user_message(
     payload: &Value,
     response_image_segments: &[String],
+    embedded: &mut crate::provider::EmbeddedImages,
 ) -> String {
     let message = payload
         .get("message")
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let local_image_segments: Vec<String> = payload
+    let mut preferred_image_segments: Vec<_> = payload
         .get("local_images")
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
         .filter_map(|value| value.as_str())
-        .map(image_source_marker)
+        .enumerate()
+        .map(|(index, path)| {
+            let mirror = response_image_segments.get(index);
+            match mirror {
+                Some(marker)
+                    if !is_image_placeholder(marker) && !embedded.contains_marker(marker) =>
+                {
+                    marker.clone()
+                }
+                _ => local_image_marker(path, mirror, embedded),
+            }
+        })
         .collect();
-
-    let mut preferred_image_segments = response_image_segments.to_vec();
-    if preferred_image_segments.len() < local_image_segments.len() {
-        preferred_image_segments.extend(
-            local_image_segments
-                .iter()
-                .skip(preferred_image_segments.len())
-                .cloned(),
-        );
-    }
+    preferred_image_segments.extend(
+        response_image_segments
+            .iter()
+            .skip(preferred_image_segments.len())
+            .cloned(),
+    );
 
     let text_elements = payload.get("text_elements").and_then(|v| v.as_array());
     let (mut merged_text, used_inline_images) =
@@ -192,7 +250,7 @@ pub(crate) fn build_codex_user_message(
         .into_iter()
         .flatten()
         .filter_map(|value| value.as_str())
-        .map(image_source_marker)
+        .map(|url| embedded.image_marker(url))
         .collect();
 
     append_image_segments(&mut merged_text, &remote_image_segments);
@@ -206,6 +264,19 @@ pub(crate) fn build_codex_user_message(
 
 fn image_source_marker(source: &str) -> String {
     format!("[Image: source: {source}]")
+}
+
+fn local_image_marker(
+    path: &str,
+    mirror: Option<&String>,
+    embedded: &crate::provider::EmbeddedImages,
+) -> String {
+    if let Some(marker) = mirror.filter(|m| embedded.contains_marker(m))
+        && !(std::path::Path::new(path).is_file() && std::fs::File::open(path).is_ok())
+    {
+        return marker.clone();
+    }
+    image_source_marker(path)
 }
 
 fn append_image_segments(content: &mut String, segments: &[String]) {

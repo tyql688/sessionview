@@ -255,6 +255,15 @@ fn subtract_codex_usage(
 }
 
 impl CodexScanAccum {
+    pub(super) fn update_service_tier(&mut self, settings: &Value) {
+        if let Some(value) = settings.get("service_tier") {
+            self.service_tier = value.as_str().and_then(|tier| match tier {
+                "default" | "standard" | "auto" | "" => None,
+                "fast" => Some("priority".to_owned()),
+                tier => Some(tier.to_owned()),
+            });
+        }
+    }
     pub(super) fn owns_usage(&mut self, entry: &CodexLine, path: &Path) -> bool {
         if !self.segment_owns_usage {
             return false;
@@ -394,6 +403,7 @@ impl CodexScanAccum {
         model: String,
         counts: CodexRawUsageCounts,
         turn_id: Option<String>,
+        service_tier: Option<String>,
     ) {
         if !counts.any_nonzero() {
             return;
@@ -412,7 +422,9 @@ impl CodexScanAccum {
         if paired {
             return;
         }
-        if let Some(event_index) = self.push_usage_event(timestamp, model, counts, None) {
+        if let Some(event_index) =
+            self.push_usage_event(timestamp, model, counts, None, service_tier)
+        {
             self.unmatched_token_count_usage
                 .entry(fingerprint)
                 .or_default()
@@ -456,8 +468,13 @@ impl CodexScanAccum {
             self.usage_events[event_index].usage_hash = Some(usage_hash);
             return;
         }
-        if let Some(event_index) = self.push_usage_event(timestamp, model, counts, Some(usage_hash))
-        {
+        if let Some(event_index) = self.push_usage_event(
+            timestamp,
+            model,
+            counts,
+            Some(usage_hash),
+            self.service_tier.clone(),
+        ) {
             self.unmatched_token_usage_records
                 .entry(fingerprint)
                 .or_default()
@@ -471,6 +488,7 @@ impl CodexScanAccum {
         model: String,
         counts: CodexRawUsageCounts,
         usage_hash: Option<String>,
+        service_tier: Option<String>,
     ) -> Option<usize> {
         let Some(usage) = codex_token_usage_from_counts(counts) else {
             self.parse_warning_count = self.parse_warning_count.saturating_add(1);
@@ -486,6 +504,7 @@ impl CodexScanAccum {
             cache_read_input_tokens: u64::from(usage.cache_read_input_tokens),
             cache_creation_input_tokens: u64::from(usage.cache_creation_input_tokens),
             usage_hash,
+            codex_service_tier: service_tier,
             cost_is_estimate: false,
             cost_usd: None,
         });

@@ -492,3 +492,100 @@ fn completed_compound_command_preserves_shell_operators_and_quotes() {
         Some(command)
     );
 }
+
+#[test]
+fn completed_user_item_renders_local_images_and_original_text_once() {
+    let item = completed(json!({"type":"UserMessage","id":"user-one","content":[
+        {"type":"text","text":"look [Image] here","text_elements":[{"byte_range":{"start":5,"end":12},"placeholder":"[Image]"}]},
+        {"type":"local_image","path":"/tmp/example.png"}]}));
+    let mirror = json!({"type":"response_item","payload":{"type":"message","id":"wire-one","role":"user","content":[{"type":"input_text","text":"look [Image] here"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}});
+    for rows in [vec![item.clone()], vec![mirror, item.clone(), item.clone()]] {
+        let parsed = parse(&rows);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(
+            parsed.messages[0].content,
+            "look [Image: source: /tmp/example.png] here"
+        );
+    }
+}
+
+#[test]
+fn single_file_rollback_removes_dialogue_from_history_and_search_but_keeps_spent_tokens() {
+    let user =
+        |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+    let reply = |text: &str| json!({"type":"response_item","payload":{"type":"message","id":"reused","role":"assistant","content":[{"type":"output_text","text":text}]}});
+    let usage = |input: u64| json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":input,"output_tokens":2,"total_tokens":input+2}}}});
+    let parsed = parse(&[
+        user("kept question"),
+        usage(10),
+        user("discarded question"),
+        reply("discarded answer"),
+        usage(11),
+        json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}),
+        user("new question"),
+        reply("new answer"),
+    ]);
+    for text in ["kept question", "new question", "new answer"] {
+        assert!(parsed.messages.iter().any(|m| m.content == text));
+        assert!(parsed.content_text.contains(text));
+    }
+    assert!(
+        !parsed
+            .messages
+            .iter()
+            .any(|m| m.content.contains("discarded"))
+    );
+    assert!(!parsed.content_text.contains("discarded"));
+    let totals = crate::provider::token_totals_from_usage_events(&parsed.usage_events);
+    assert_eq!((totals.input_tokens, totals.output_tokens), (21, 4));
+}
+
+#[test]
+fn missing_codex_image_uses_the_embedded_mirror_at_the_same_position() {
+    use crate::services::image_cache::{ImageCacheService, extract_image_paths};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("missing.gif");
+    let item = completed(json!({"type":"UserMessage","id":"picture","content":[
+        {"type":"text","text":"look [Image] here","text_elements":[{"byte_range":{"start":5,"end":12},"placeholder":"[Image]"}]},
+        {"type":"local_image","path":path}]}));
+    let mirror = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"look [Image] here"},{"type":"input_image","image_url":format!("data:image/gif;base64,{gif}")}]}});
+    let parsed = parse(&[mirror, item]);
+    assert_eq!(parsed.messages.len(), 1);
+    let sources = extract_image_paths(&parsed.messages);
+    assert_eq!(sources.len(), 1);
+    assert!(sources[0].starts_with("sessionview-image:"));
+    assert_eq!(
+        parsed.messages[0].content,
+        format!("look [Image: source: {}] here", sources[0])
+    );
+    assert!(!parsed.content_text.contains(gif));
+    let cache = ImageCacheService::new(dir.path());
+    cache
+        .cache_embedded(&parsed.messages, &parsed.embedded_images)
+        .unwrap();
+    assert_eq!(
+        fs::read(cache.resolve_cached_path(&sources[0]).unwrap()).unwrap(),
+        STANDARD.decode(gif).unwrap()
+    );
+}
+
+#[test]
+fn configuration_and_failed_completion_surface_without_counting_normal_completions() {
+    let parsed = parse(&[
+        json!({"type":"response_item","payload":{"type":"configuration_update","reasoning":{"effort":"max"}}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","error":{"message":"fixture failure"}}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","error":null,"last_agent_message":"already recorded"}}),
+    ]);
+    assert_eq!(parsed.parse_warning_count, 0);
+    assert_eq!(
+        parsed
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        ["[reasoning_effort] max", "[turn_failed] fixture failure"]
+    );
+}
