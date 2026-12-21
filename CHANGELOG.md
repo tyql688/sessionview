@@ -4,7 +4,12 @@
 
 ### Added
 
-- Qoder (international) sessions now include tools, images, API errors, compactions and linked subagents. SessionView uses recorded usage when available and estimates zeroed counters from visible text. On macOS, Resume opens the matching local task in Qoder when the desktop app is installed. Subagents resume their parent session.
+- Qoder (international) sessions include tools, images, API errors, compactions and linked subagents. Calls with zeroed counters contribute only to the call count. On macOS and Windows, SessionView uses the desktop task title when available and opens matching local tasks in Qoder Desktop. CLI sessions resume with their own configuration directory. Subagents resume their parent session.
+
+### Fixed
+
+- Mermaid diagrams render multiline labels in the macOS session timeline. Packaged builds render KaTeX fractions and set operators.
+- JSON and Markdown exports preserve quotes, line breaks and backslashes while masking home paths. Markdown includes session-level usage such as Qoder compactions.
 
 ## [0.8.5] - 2026-10-20
 

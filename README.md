@@ -78,7 +78,7 @@ SessionView currently reads local history from:
 
 When a tool exposes enough information, SessionView can also resume the selected session in the matching terminal agent. CC-Mirror follows its configured variant. Parsing depth depends on what each tool records locally, but SessionView normalizes messages, tool calls, reasoning/thinking blocks, token usage, images, and child sessions wherever the source data exposes them.
 
-On macOS, Resume opens a local Qoder task in the installed desktop app. The CLI command is available separately. Subagents resume their parent session. Qoder usage uses recorded counts when available. For calls with zeroed counters, SessionView estimates tokens from visible text and counts the previous prompt as a cache read for up to five minutes on the same model.
+On macOS and Windows, SessionView uses Qoder’s desktop task title when available and keeps the full prompt in the conversation. Resume opens a matching local task in Qoder Desktop or launches the CLI for the session’s profile. Subagents resume their parent session. The CLI command can also be copied separately. Each completed call counts once. Token and cache totals include only usage reported by Qoder.
 
 ## Install
 
