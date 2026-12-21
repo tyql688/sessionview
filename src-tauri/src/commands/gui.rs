@@ -42,7 +42,7 @@ gui_commands! {
     reindex_providers(providers: Vec<String>, aggressive: Option<bool>) -> usize;
     get_tree() -> Vec<TreeNode>;
     get_session_detail(session_id: String, request_seq: Option<u64>) -> SessionDetail;
-    get_session_meta(session_id: String) -> SessionMeta;
+    get_session_meta(session_id: String) -> Option<SessionMeta>;
     get_session_open_window(session_id: String, offset: i64, limit: usize, request_id: Option<String>, request_seq: Option<u64>) -> SessionOpenWindow;
     get_session_messages_window(session_id: String, offset: i64, limit: usize, request_id: Option<String>, request_seq: Option<u64>) -> SessionMessagesWindow;
     get_session_turn_outline(session_id: String, request_seq: Option<u64>) -> SessionTurnOutline;

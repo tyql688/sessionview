@@ -58,6 +58,8 @@
     "messages": "messages",
     "export": "Export",
     "resume": "Resume",
+    "resumeParent": "Resume parent session",
+    "copyParentResumeCommand": "Copy parent session resume command",
     "created": "Created",
     "noMessages": "No messages in this session",
     "loadInterrupted": "Session load was interrupted — try reopening the session",

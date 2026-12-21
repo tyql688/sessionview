@@ -281,8 +281,8 @@ export default function App() {
       openSession,
       onLoadFailed: () => toastError(tRef.current("toast.subagentLoadFailed")),
       onNotFound: () => toastError(tRef.current("toast.subagentNotFound")),
-      onChildSessionLoadError: (parentId, error) => {
-        console.error(`Failed to load child sessions for parent ${parentId}:`, error);
+      onLookupError: (sessionId, error) => {
+        console.error(`Failed to resolve subagent using session ${sessionId}:`, error);
       },
     });
 

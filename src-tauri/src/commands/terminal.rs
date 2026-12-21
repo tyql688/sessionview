@@ -33,8 +33,26 @@ fn sanitize_session_id(id: &str) -> anyhow::Result<String> {
 }
 
 fn resolve_resume_target(db: &Database, session_id: &str) -> anyhow::Result<ResumeTarget> {
-    let safe_id = sanitize_session_id(session_id)?;
-    let session = load_session_meta(db, session_id)?;
+    let mut safe_id = sanitize_session_id(session_id)?;
+    let mut session = load_session_meta(db, session_id)?;
+    let mut visited = std::collections::HashSet::new();
+    while session.provider == crate::models::Provider::Claude
+        && session.is_sidechain
+        && session.id.starts_with("agent-")
+    {
+        if !visited.insert(session.id.clone()) {
+            anyhow::bail!("cycle in Claude subagent parents");
+        }
+        let parent = session
+            .parent_id
+            .as_deref()
+            .ok_or_else(|| anyhow!("Claude subagent has no indexed parent"))?;
+        safe_id = sanitize_session_id(parent)?;
+        session = load_session_meta(db, &safe_id)?;
+        if session.provider != crate::models::Provider::Claude {
+            anyhow::bail!("Claude subagent parent belongs to a different provider");
+        }
+    }
     let variant_name = session
         .variant_name
         .as_deref()
@@ -140,7 +158,9 @@ fn detect_terminal_sync() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_terminal_sync, get_resume_command_for_db, sanitize_session_id};
+    use super::{
+        detect_terminal_sync, get_resume_command_for_db, resolve_resume_target, sanitize_session_id,
+    };
     use crate::db::Database;
     use crate::models::{Provider, SessionMeta};
     use crate::provider::ParsedSession;
@@ -245,11 +265,11 @@ mod tests {
         }
     }
 
-    fn db_with_session(meta: SessionMeta) -> (TempDir, Database) {
+    fn db_with_sessions<const N: usize>(metas: [SessionMeta; N]) -> (TempDir, Database) {
         let dir = TempDir::new().unwrap();
         let db = Database::open(dir.path()).unwrap();
-        let provider = meta.provider.clone();
-        let parsed = ParsedSession {
+        let provider = metas[0].provider.clone();
+        let parsed = metas.map(|meta| ParsedSession {
             meta,
             messages: Vec::new(),
             content_text: String::new(),
@@ -257,8 +277,8 @@ mod tests {
             child_session_ids: Vec::new(),
             usage_events: Vec::new(),
             source_mtime: 0,
-        };
-        db.sync_provider_snapshot(&provider, &[parsed], true, &[])
+        });
+        db.sync_provider_snapshot(&provider, &parsed, true, &[])
             .unwrap();
         (dir, db)
     }
@@ -270,7 +290,7 @@ mod tests {
             Provider::Claude,
             "/tmp/proj",
         );
-        let (_dir, db) = db_with_session(meta);
+        let (_dir, db) = db_with_sessions([meta]);
         let command =
             get_resume_command_for_db(&db, "11111111-1111-4111-a111-111111111111").unwrap();
         assert_eq!(
@@ -286,10 +306,22 @@ mod tests {
             Provider::OpenCode,
             "/tmp/proj",
         );
-        let (_dir, db) = db_with_session(meta);
+        let (_dir, db) = db_with_sessions([meta]);
         let command =
             get_resume_command_for_db(&db, "22222222-2222-4222-a222-222222222222").unwrap();
         assert_eq!(command, "opencode -s 22222222-2222-4222-a222-222222222222");
+    }
+
+    #[test]
+    fn claude_agent_resume_targets_the_indexed_parent_and_its_project() {
+        let parent = synthetic_meta("parent", Provider::Claude, "/tmp/root-project");
+        let mut child = synthetic_meta("agent-child", Provider::Claude, "/tmp/child-project");
+        child.is_sidechain = true;
+        child.parent_id = Some(parent.id.clone());
+        let (_dir, db) = db_with_sessions([parent, child]);
+        let target = resolve_resume_target(&db, "agent-child").unwrap();
+        assert_eq!(target.command, "claude --resume parent");
+        assert_eq!(target.cwd.as_deref(), Some("/tmp/root-project"));
     }
 
     #[test]

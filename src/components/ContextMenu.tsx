@@ -6,6 +6,7 @@ export interface MenuItemDef {
   label: string | (() => string);
   shortcut?: string;
   danger?: boolean;
+  disabled?: boolean;
   separator?: boolean;
   onClick: () => void;
 }
@@ -47,6 +48,7 @@ export function ContextMenu(props: Props) {
               ) : (
                 <Menu.Item
                   key={i}
+                  disabled={item.disabled}
                   className={cn(
                     "flex cursor-default items-center justify-between gap-6 rounded-md px-2 py-1.5 text-sm outline-none select-none data-highlighted:bg-accent data-highlighted:text-accent-foreground",
                     item.danger &&

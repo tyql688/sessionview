@@ -9,7 +9,7 @@ import {
   extractAgentNickname,
   extractSubagentInfo,
   isAgentToolMessage,
-  matchesSubagentSession,
+  resolveSubagentSession,
   parseToolJsonObject,
 } from "@/lib/subagent";
 import type { Message, ToolMetadata } from "@/lib/types";
@@ -338,51 +338,33 @@ describe("extractSubagentInfo", () => {
   });
 });
 
-describe("matchesSubagentSession", () => {
-  it("matches antigravity full prompts against truncated child titles", () => {
-    expect(
-      matchesSubagentSession(
-        {
-          id: "child-1",
-          title:
-            "Please perform the analysis using ONLY the `view_file` and `list_dir` tools...",
-        },
-        "parent-1",
-        {
-          description:
-            "Please perform the analysis using ONLY the `view_file` and `list_dir` tools (do NOT use shell commands).",
-        },
-      ),
-    ).toBe(true);
+describe("resolveSubagentSession", () => {
+  it("does not substitute a same-description child for a missing explicit identity", async () => {
+    await expect(resolveSubagentSession(["parent"], { agentId: "missing-child", description: "review" }, {
+      getChildSessions: async () => [{ id: "different-child", title: "review", provider: "codex", project_name: "", is_sidechain: true }],
+      getSessionMeta: async () => null,
+    })).resolves.toBeUndefined();
   });
 
-  it("keeps exact agent id matching for provider-specific child ids", () => {
-    expect(
-      matchesSubagentSession(
-        { id: "parent-1:agent-0", title: "child task" },
-        "parent-1",
-        { agentId: "agent-0" },
-      ),
-    ).toBe(true);
+  it.each([
+    ["parent-1:agent-0", "child task", { agentId: "agent-0" }],
+    ["agent-a1111111111111111", "ws_nte2_v2", { agentId: "ws_nte2_v2@session-1111" }],
+    ["parent-1:agent-a1111111111111111", "child task", { agentId: "a1111111111111111" }],
+    ["child-1", "Please perform the analysis...", { description: "Please perform the analysis using tools" }],
+  ])("resolves %s through the lookup interface", async (id, title, request) => {
+    const candidate = { id, title, provider: "codex" as const, project_name: "project", is_sidechain: true };
+    await expect(resolveSubagentSession(["parent-1"], request, {
+      getChildSessions: async () => [candidate],
+      getSessionMeta: async () => null,
+    })).resolves.toEqual(candidate);
   });
 
-  it("matches Claude teammate aliases against agentType child titles", () => {
-    expect(
-      matchesSubagentSession(
-        { id: "agent-a1111111111111111", title: "ws_nte2_v2" },
-        "parent-1",
-        { agentId: "ws_nte2_v2@session-1111" },
-      ),
-    ).toBe(true);
-  });
-
-  it("matches raw Claude child ids to agent-prefixed session ids", () => {
-    expect(
-      matchesSubagentSession(
-        { id: "parent-1:agent-a1111111111111111", title: "child task" },
-        "parent-1",
-        { agentId: "a1111111111111111" },
-      ),
-    ).toBe(true);
+  it("does not choose arbitrarily between children with the same task label", async () => {
+    await expect(resolveSubagentSession(["parent"], { description: "review" }, {
+      getChildSessions: async () => ["first", "second"].map((id) => ({
+        id, title: "review", provider: "dsh" as const, project_name: "project", is_sidechain: true,
+      })),
+      getSessionMeta: async () => null,
+    })).resolves.toBeUndefined();
   });
 });

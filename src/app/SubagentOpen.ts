@@ -1,5 +1,5 @@
-import type { SessionMeta, SessionRef } from "@/lib/types";
-import { findChildSessionById, matchesSubagentSession } from "@/lib/subagent";
+import type { SessionRef } from "@/lib/types";
+import { resolveSubagentSession, type SubagentLookup } from "@/lib/subagent";
 
 export interface OpenSubagentDetail {
   description?: string;
@@ -8,14 +8,11 @@ export interface OpenSubagentDetail {
   parentSessionId?: string;
 }
 
-export interface OpenSubagentDeps {
+export interface OpenSubagentDeps extends SubagentLookup {
   getActiveParentSessionIds: () => string[];
-  getChildSessions: (parentId: string) => Promise<SessionRef[]>;
-  getSessionMeta: (sessionId: string) => Promise<SessionMeta>;
   openSession: (session: SessionRef) => void;
   onLoadFailed: () => void;
   onNotFound: () => void;
-  onChildSessionLoadError?: (parentId: string, error: unknown) => void;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -40,45 +37,17 @@ export function openSubagentDetailFromEvent(event: Event): OpenSubagentDetail {
   };
 }
 
-export function candidateParentSessionIds(detail: OpenSubagentDetail, activeParentSessionIds: string[]): string[] {
-  if (detail.parentSessionId) return [detail.parentSessionId];
-  return activeParentSessionIds.filter((id) => id.length > 0);
-}
-
 export async function openSubagent(detail: OpenSubagentDetail, deps: OpenSubagentDeps): Promise<void> {
-  // Lazy read: an explicit parentSessionId must not touch the active-tab
-  // lookup (covered by tests asserting zero active-parent reads).
-  const parentIds = detail.parentSessionId
-    ? candidateParentSessionIds(detail, [])
-    : candidateParentSessionIds(detail, deps.getActiveParentSessionIds());
-
-  let anyParentResolved = false;
-  for (const parentId of parentIds) {
-    try {
-      const children = await deps.getChildSessions(parentId);
-      anyParentResolved = true;
-      const match = children.find((candidate) => matchesSubagentSession(candidate, parentId, detail));
-      if (match) {
-        deps.openSession(match);
-        return;
-      }
-    } catch (error) {
-      deps.onChildSessionLoadError?.(parentId, error);
-    }
-  }
-
-  const byId = await findChildSessionById(detail.agentId, deps.getSessionMeta);
-  if (byId) {
-    deps.openSession(byId);
-    return;
-  }
-
-  if (!anyParentResolved && parentIds.length > 0) {
+  const parentIds = detail.parentSessionId ? [detail.parentSessionId] : deps.getActiveParentSessionIds();
+  let match: SessionRef | undefined;
+  try {
+    match = await resolveSubagentSession(parentIds, detail, deps);
+  } catch {
     deps.onLoadFailed();
     return;
   }
-
-  deps.onNotFound();
+  if (match) deps.openSession(match);
+  else deps.onNotFound();
 }
 
 export function createOpenSubagentHandler(deps: OpenSubagentDeps): (event: Event) => void {

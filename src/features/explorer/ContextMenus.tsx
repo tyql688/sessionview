@@ -1,6 +1,7 @@
 import type { MenuItemDef } from "@/components/ContextMenu";
 import type { Provider, TreeNode } from "@/lib/types";
 import { openInFolder } from "@/lib/tauri";
+import { resumesClaudeParent } from "@/lib/subagent";
 import { errorMessage } from "@/lib/errors";
 import { toast, toastError } from "@/stores/toast";
 import { selectionCount } from "@/features/explorer/selection";
@@ -20,6 +21,7 @@ export interface SessionMenuContext {
 
 export function buildSessionMenuItems(ctx: SessionMenuContext): MenuItemDef[] {
   const { node, sessionProjectPath, t } = ctx;
+  const resumesParent = resumesClaudeParent(node);
   return [
     {
       label: t("contextMenu.copySessionId"),
@@ -28,7 +30,8 @@ export function buildSessionMenuItems(ctx: SessionMenuContext): MenuItemDef[] {
       },
     },
     {
-      label: t("contextMenu.copyResumeCommand"),
+      label: resumesParent ? t("session.copyParentResumeCommand") : t("contextMenu.copyResumeCommand"),
+      disabled: resumesParent && !ctx.resumeCommand,
       onClick: async () => {
         try {
           if (!ctx.resumeCommand) throw new Error("resume command unavailable");
@@ -61,7 +64,8 @@ export function buildSessionMenuItems(ctx: SessionMenuContext): MenuItemDef[] {
       : []),
     { label: "", separator: true, onClick: () => {} },
     {
-      label: t("contextMenu.resumeSession"),
+      label: resumesParent ? t("session.resumeParent") : t("contextMenu.resumeSession"),
+      disabled: resumesParent && !ctx.resumeCommand,
       onClick: async () => {
         await ctx.resumeSession(node.id, ctx.terminalApp);
       },

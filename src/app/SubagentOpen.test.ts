@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import type { SessionRef } from "@/lib/types";
 import {
-  candidateParentSessionIds,
   openSubagent,
   openSubagentDetailFromEvent,
 } from "@/app/SubagentOpen";
@@ -17,23 +16,6 @@ function session(overrides: Partial<SessionRef>): SessionRef {
     ...overrides,
   };
 }
-
-describe("candidateParentSessionIds", () => {
-  it("uses the explicit parent session when present", () => {
-    expect(
-      candidateParentSessionIds({ parentSessionId: "parent-explicit" }, [
-        "active-1",
-        "active-2",
-      ]),
-    ).toEqual(["parent-explicit"]);
-  });
-
-  it("falls back to non-empty active parent ids", () => {
-    expect(candidateParentSessionIds({}, ["active-1", "", "active-2"])).toEqual(
-      ["active-1", "active-2"],
-    );
-  });
-});
 
 describe("openSubagentDetailFromEvent", () => {
   it("extracts only string detail fields", () => {
@@ -57,6 +39,42 @@ describe("openSubagentDetailFromEvent", () => {
 });
 
 describe("openSubagent", () => {
+  it("prefers the requested id over an earlier child with the same description", async () => {
+    const opened: string[] = [];
+    await openSubagent(
+      { agentId: "second", description: "review", parentSessionId: "parent" },
+      {
+        getActiveParentSessionIds: () => [],
+        getChildSessions: async () => [
+          session({ id: "first", title: "review" }),
+          session({ id: "second", title: "review" }),
+        ],
+        getSessionMeta: async () => { throw new Error("unused"); },
+        openSession: (child) => { opened.push(child.id); },
+        onLoadFailed: () => { throw new Error("load failed"); },
+        onNotFound: () => { throw new Error("not found"); },
+      },
+    );
+    expect(opened).toEqual(["second"]);
+  });
+
+  it("reports a failed exact-id lookup as a load failure", async () => {
+    let failed = false;
+    let missing = false;
+    await openSubagent(
+      { agentId: "child", parentSessionId: "fork" },
+      {
+        getActiveParentSessionIds: () => [],
+        getChildSessions: async () => [],
+        getSessionMeta: async () => { throw new Error("database unavailable"); },
+        openSession: () => { throw new Error("must not open"); },
+        onLoadFailed: () => { failed = true; },
+        onNotFound: () => { missing = true; },
+      },
+    );
+    expect({ failed, missing }).toEqual({ failed: true, missing: false });
+  });
+
   it("opens the first child matching the requested agent id", async () => {
     const opened: SessionRef[] = [];
     const loadErrors: string[] = [];
@@ -79,9 +97,7 @@ describe("openSubagent", () => {
             session({ id: "agent-child-2", title: "Second child" }),
           ];
         },
-        getSessionMeta: async (id) => {
-          throw new Error(`session not found: ${id}`);
-        },
+        getSessionMeta: async () => null,
         openSession: (child) => opened.push(child),
         onLoadFailed: () => {
           loadFailed += 1;
@@ -89,7 +105,7 @@ describe("openSubagent", () => {
         onNotFound: () => {
           notFound += 1;
         },
-        onChildSessionLoadError: (parentId) => loadErrors.push(parentId),
+        onLookupError: (parentId) => loadErrors.push(parentId),
       },
     );
 
@@ -120,9 +136,7 @@ describe("openSubagent", () => {
             }),
           ];
         },
-        getSessionMeta: async (id) => {
-          throw new Error(`session not found: ${id}`);
-        },
+        getSessionMeta: async () => null,
         openSession: (child) => opened.push(child),
         onLoadFailed: () => {
           throw new Error("should not report total load failure");
@@ -130,7 +144,7 @@ describe("openSubagent", () => {
         onNotFound: () => {
           throw new Error("should find a child");
         },
-        onChildSessionLoadError: (parentId) => loadErrors.push(parentId),
+        onLookupError: (parentId) => loadErrors.push(parentId),
       },
     );
 
@@ -149,9 +163,7 @@ describe("openSubagent", () => {
         getChildSessions: async () => {
           throw new Error("IPC failed");
         },
-        getSessionMeta: async (id) => {
-          throw new Error(`session not found: ${id}`);
-        },
+        getSessionMeta: async () => null,
         openSession: () => {
           throw new Error("should not open a child");
         },
@@ -179,9 +191,7 @@ describe("openSubagent", () => {
         getChildSessions: async () => [
           session({ id: "child-1", title: "Ada" }),
         ],
-        getSessionMeta: async (id) => {
-          throw new Error(`session not found: ${id}`);
-        },
+        getSessionMeta: async () => null,
         openSession: () => {
           throw new Error("should not open a child");
         },

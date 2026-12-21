@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n/index";
 import { fmtTokens } from "@/lib/formatters";
-import { findChildSessionById, matchesSubagentSession, type SubagentMatchRequest } from "@/lib/subagent";
+import { resolveSubagentSession, type SubagentMatchRequest } from "@/lib/subagent";
 import { getChildSessions, getSessionMeta, getSessionOpenWindow } from "@/lib/tauri";
 import type { Message, SessionMeta } from "@/lib/types";
 import { errorMessage } from "@/lib/errors";
@@ -23,12 +23,14 @@ interface LoadedPreview {
  * and the last few dialogue messages without leaving the parent session.
  * The external-link button opens the full session in a tab.
  */
-export function SubagentInline(props: {
+interface Props {
   parentSessionId: string;
   request: SubagentMatchRequest;
   /** Short identity shown in the header (child prompt or agent id). */
   label: string | null;
-}) {
+}
+
+export function SubagentInline(props: Props) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -39,10 +41,10 @@ export function SubagentInline(props: {
     setLoading(true);
     setError(null);
     try {
-      const children = await getChildSessions(props.parentSessionId);
-      const match =
-        children.find((candidate) => matchesSubagentSession(candidate, props.parentSessionId, props.request)) ??
-        (await findChildSessionById(props.request.agentId, getSessionMeta));
+      const match = await resolveSubagentSession([props.parentSessionId], props.request, {
+        getChildSessions,
+        getSessionMeta,
+      });
       if (!match) {
         setError(t("toast.subagentNotFound"));
         return;

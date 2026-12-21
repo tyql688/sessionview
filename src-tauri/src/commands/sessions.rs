@@ -126,9 +126,16 @@ pub async fn get_session_detail(
     .await
 }
 
-pub async fn get_session_meta(session_id: String, state: AppState) -> CommandResult<SessionMeta> {
-    super::blocking(move || -> anyhow::Result<SessionMeta> {
-        load_session_meta(&state.db, &session_id).map_err(anyhow::Error::msg)
+pub async fn get_session_meta(
+    session_id: String,
+    state: AppState,
+) -> CommandResult<Option<SessionMeta>> {
+    super::blocking(move || -> anyhow::Result<Option<SessionMeta>> {
+        match load_session_meta(&state.db, &session_id) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(crate::services::error::ServiceError::SessionNotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     })
     .await
 }

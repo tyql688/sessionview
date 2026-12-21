@@ -3,6 +3,7 @@ import { ChartColumn, Download, SquareTerminal, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { getResumeCommand } from "@/lib/tauri";
+import { resumesClaudeParent } from "@/lib/subagent";
 import { toast, toastError } from "@/stores/toast";
 import type { SessionMeta, Message } from "@/lib/types";
 import { useI18n } from "@/i18n/index";
@@ -22,6 +23,8 @@ interface SessionToolbarProps {
 
 export function SessionToolbar(props: SessionToolbarProps) {
   const { t, locale } = useI18n();
+  const resumesParent = resumesClaudeParent(props.meta);
+  const copyLabel = resumesParent ? t("session.copyParentResumeCommand") : t("session.copyResumeCommand");
 
   const copyResumeCommand = async () => {
     try {
@@ -104,28 +107,29 @@ export function SessionToolbar(props: SessionToolbarProps) {
               </TooltipTrigger>
               <TooltipContent side="bottom">{t("session.analytics")}</TooltipContent>
             </Tooltip>
-            {!(props.meta.is_sidechain && ["kimi", "commandcode"].includes(props.meta.provider)) && (
-              <>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={t("session.copyResumeCommand")}
-                        onClick={() => void copyResumeCommand()}
-                      />
-                    }
-                  >
-                    <SquareTerminal className="size-4" aria-hidden="true" />
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">{t("session.copyResumeCommand")}</TooltipContent>
-                </Tooltip>
-                <Button size="sm" onClick={props.onResume}>
-                  {t("session.resume")}
-                </Button>
-              </>
-            )}
+            {!(props.meta.is_sidechain && ["kimi", "commandcode"].includes(props.meta.provider)) &&
+              (!resumesParent || props.meta.parent_id) && (
+                <>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={copyLabel}
+                          onClick={() => void copyResumeCommand()}
+                        />
+                      }
+                    >
+                      <SquareTerminal className="size-4" aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">{copyLabel}</TooltipContent>
+                  </Tooltip>
+                  <Button size="sm" onClick={props.onResume}>
+                    {resumesParent ? t("session.resumeParent") : t("session.resume")}
+                  </Button>
+                </>
+              )}
             <Button variant="outline" size="sm" onClick={props.onExport}>
               <Download className="size-3.5" aria-hidden="true" />
               {t("session.export")}

@@ -151,7 +151,7 @@ type BackendCommandMap = {
   reindex_providers: CommandSpec<{ providers: string[]; aggressive: boolean }, number>;
   get_tree: CommandSpec<undefined, TreeNode[]>;
   get_session_detail: CommandSpec<{ sessionId: string; requestSeq: number }, SessionDetail>;
-  get_session_meta: CommandSpec<{ sessionId: string }, SessionMeta>;
+  get_session_meta: CommandSpec<{ sessionId: string }, SessionMeta | null>;
   get_session_open_window: CommandSpec<
     {
       sessionId: string;
@@ -352,7 +352,7 @@ export async function getChildSessions(parentId: string): Promise<SessionMeta[]>
   return invokeCommand("get_child_sessions", { parentId });
 }
 
-export async function getSessionMeta(sessionId: string): Promise<SessionMeta> {
+export async function getSessionMeta(sessionId: string): Promise<SessionMeta | null> {
   return invokeCommand("get_session_meta", { sessionId });
 }
 

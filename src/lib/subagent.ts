@@ -1,4 +1,8 @@
-import type { Message, ToolMetadata } from "@/lib/types";
+import type { Message, SessionMeta, SessionRef, ToolMetadata, TreeNode } from "@/lib/types";
+
+export function resumesClaudeParent(session: Pick<TreeNode, "id" | "provider" | "is_sidechain">): boolean {
+  return session.provider === "claude" && session.is_sidechain === true && session.id.startsWith("agent-");
+}
 
 /** Providers whose subagents are indexed as openable child sessions.
  *  Copilot and Command Code persist them inline in the parent source, but the
@@ -42,29 +46,51 @@ export interface SubagentMatchRequest {
   agentId?: string;
 }
 
-export interface SubagentMatchCandidate {
-  id: string;
-  title: string;
+export interface SubagentLookup {
+  getChildSessions: (parentId: string) => Promise<SessionRef[]>;
+  getSessionMeta: (sessionId: string) => Promise<SessionMeta | null>;
+  onLookupError?: (sessionId: string, error: unknown) => void;
 }
 
-/**
- * Resolve a delegated child by its exact session id. This reaches children
- * outside the viewed session's own — a forked session's inherited delegations
- * belong to the session it was forked from. Only a session that has a parent
- * qualifies; a rejected lookup means the id names no indexed session.
- */
-export async function findChildSessionById<T extends { parent_id?: string }>(
-  agentId: string | undefined,
-  getSessionMeta: (sessionId: string) => Promise<T>,
-): Promise<T | undefined> {
-  const id = agentId?.trim();
-  if (!id) return undefined;
-  try {
-    const meta = await getSessionMeta(id);
-    return meta.parent_id ? meta : undefined;
-  } catch {
-    return undefined;
+/** Resolve a delegated session by identity, then by an unambiguous label.
+ * Missing records return undefined; incomplete lookups reject if no match was found. */
+export async function resolveSubagentSession(
+  parentIds: string[],
+  request: SubagentMatchRequest,
+  lookup: SubagentLookup,
+): Promise<SessionRef | undefined> {
+  const candidates = new Map<string, { session: SessionRef; rank: number }>();
+  const failures: unknown[] = [];
+  for (const parentId of new Set(parentIds.filter((id) => id.length > 0))) {
+    try {
+      for (const session of await lookup.getChildSessions(parentId)) {
+        const rank = subagentMatchRank(session, parentId, request);
+        if (rank > (candidates.get(session.id)?.rank ?? 0)) candidates.set(session.id, { session, rank });
+      }
+    } catch (error) {
+      failures.push(error);
+      lookup.onLookupError?.(parentId, error);
+    }
   }
+
+  const ranked = [...candidates.values()].sort((a, b) => b.rank - a.rank);
+  const best = ranked[0];
+  const unique = best && best.rank !== ranked[1]?.rank;
+  if (unique && best.rank >= 4) return best.session;
+
+  const id = request.agentId?.trim();
+  if (id) {
+    try {
+      const session = await lookup.getSessionMeta(id);
+      if (session?.parent_id) return session;
+    } catch (error) {
+      lookup.onLookupError?.(id, error);
+      throw error;
+    }
+  }
+  if (unique) return best.session;
+  if (failures.length > 0) throw new AggregateError(failures, "Failed to resolve subagent session");
+  return undefined;
 }
 
 export function isAgentToolMessage(message: Pick<Message, "tool_name" | "tool_metadata">): boolean {
@@ -213,38 +239,33 @@ function agentIdAliases(agentId: string): string[] {
   return [...new Set([trimmed, withoutSession, withoutAgentPrefix])].filter((value) => value.length > 0);
 }
 
-export function matchesSubagentSession(
-  candidate: SubagentMatchCandidate,
-  parentId: string,
-  request: SubagentMatchRequest,
-): boolean {
+function subagentMatchRank(candidate: SessionRef, parentId: string, request: SubagentMatchRequest): number {
   const agentId = request.agentId?.trim();
   if (agentId) {
-    for (const alias of agentIdAliases(agentId)) {
-      if (
-        candidate.id === alias ||
-        candidate.id === `agent-${alias}` ||
-        candidate.id === `${parentId}:${alias}` ||
-        candidate.id === `${parentId}:agent-${alias}` ||
-        candidate.title === alias
-      ) {
-        return true;
-      }
-    }
+    if (candidate.id === agentId) return 5;
+    const aliases = agentIdAliases(agentId);
+    if (
+      aliases.some(
+        (alias) =>
+          candidate.id === alias ||
+          candidate.id === `agent-${alias}` ||
+          candidate.id === `${parentId}:${alias}` ||
+          candidate.id === `${parentId}:agent-${alias}`,
+      )
+    )
+      return 4;
+    if (aliases.includes(candidate.title)) return 3;
   }
 
   const nickname = request.nickname?.trim();
-  if (nickname && candidate.title === nickname) {
-    return true;
-  }
+  if (nickname && candidate.title === nickname) return 3;
+
+  if (agentId) return 0;
 
   const description = request.description?.trim();
-  if (!description) return false;
+  if (!description) return 0;
   const title = candidate.title.trim();
-  if (title === description || title.startsWith(description)) {
-    return true;
-  }
-
+  if (title === description) return 2;
   const titlePrefix = stripTitleTruncation(title);
-  return titlePrefix.length > 0 && description.startsWith(titlePrefix);
+  return titlePrefix.length > 0 && (title.startsWith(description) || description.startsWith(titlePrefix)) ? 1 : 0;
 }

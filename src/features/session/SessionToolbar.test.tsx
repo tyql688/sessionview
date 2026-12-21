@@ -47,6 +47,16 @@ beforeAll(async () => {
 });
 
 describe("SessionToolbar provider metadata", () => {
+  it("labels Claude subagent actions with their parent target", () => {
+    renderToolbar({ ...meta("claude", ""), id: "agent-worker", is_sidechain: true, parent_id: "parent" });
+    expect(screen.getByRole("button", { name: "Resume parent session" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy parent session resume command" })).toBeVisible();
+  });
+
+  it("hides the resume action on an unlinked Claude subagent", () => {
+    renderToolbar({ ...meta("claude", ""), id: "agent-worker", is_sidechain: true });
+    expect(screen.queryByRole("button", { name: /resume/i })).not.toBeInTheDocument();
+  });
   it.each([
     ["dsh", "reviewer"],
     ["kimi", "kimi-for-coding"],

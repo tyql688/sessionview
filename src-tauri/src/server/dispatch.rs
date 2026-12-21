@@ -341,17 +341,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_surfaces_command_errors() {
+    async fn dispatch_distinguishes_missing_session_from_database_failure() {
         let dir = tempfile::TempDir::new().unwrap();
+        let state = test_state(dir.path());
         let result = dispatch(
-            test_state(dir.path()),
+            state.clone(),
+            "get_session_meta",
+            serde_json::json!({ "sessionId": "missing-session" }),
+        )
+        .await;
+        assert!(matches!(result, Ok(Value::Null)));
+
+        state
+            .db
+            .with_transaction(|conn| {
+                conn.execute("DROP TABLE sessions", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let result = dispatch(
+            state,
             "get_session_meta",
             serde_json::json!({ "sessionId": "missing-session" }),
         )
         .await;
         match result {
             Err(DispatchError::Command(e)) => {
-                assert!(format!("{:#}", e.0).contains("session not found"));
+                assert!(format!("{:#}", e.0).contains("no such table"));
             }
             _ => panic!("expected Command error"),
         }
