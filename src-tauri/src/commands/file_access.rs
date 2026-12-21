@@ -55,24 +55,24 @@ fn tmp_dir_allows_image(canonical: &Path) -> bool {
     })
 }
 
-pub async fn read_image_base64(path: String) -> CommandResult<String> {
-    super::blocking(move || read_image_base64_sync(&path)).await
+pub async fn read_image_base64(path: String, state: AppState) -> CommandResult<String> {
+    super::blocking(move || read_image_base64_sync(&path, state.db.data_dir())).await
 }
 
-fn read_image_base64_sync(path: &str) -> CommandResult<String> {
-    use crate::services::image_cache::{ImageCacheService, image_cache_data_dir};
+fn read_image_base64_sync(path: &str, data_dir: &Path) -> CommandResult<String> {
+    use crate::services::image_cache::ImageCacheService;
 
     let path = path.trim().trim_start_matches('\u{feff}').to_string();
     let p = Path::new(&path);
+    let cache = ImageCacheService::new(data_dir);
 
     // Determine which file to read: original if it exists, else cached copy
-    let resolved = if p.exists() {
+    let original = !path.starts_with("sessionview-image:") && p.exists();
+    let resolved = if original {
         p.to_path_buf()
     } else {
         // Try cache fallback
-        let data_dir = image_cache_data_dir().ok_or_else(|| anyhow!("image not found: {path}"))?;
-        let service = ImageCacheService::new(&data_dir);
-        service
+        cache
             .resolve_cached_path(&path)
             .ok_or_else(|| anyhow!("image not found: {path}"))?
     };
@@ -81,7 +81,9 @@ fn read_image_base64_sync(path: &str) -> CommandResult<String> {
     let canonical = resolved
         .canonicalize()
         .with_context(|| format!("failed to resolve image path {}", resolved.display()))?;
-    if !read_image_canonical_allowed(&canonical, &homes::all_homes()) {
+    if !(read_image_canonical_allowed(&canonical, &homes::all_homes())
+        || (!original && cache.allows_cached_file(&canonical)))
+    {
         log::warn!(
             "read_image_base64 denied (not under an indexed home or temp): {}",
             canonical.display()
@@ -131,7 +133,7 @@ fn read_image_within(canonical: &Path, max_bytes: u64) -> CommandResult<String> 
     Ok(format!("data:{mime};base64,{b64}"))
 }
 
-const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+use crate::services::image_cache::MAX_IMAGE_BYTES;
 
 /// Whether `canonical` lies under a home's `.claude` or `.cc-mirror` tree,
 /// where Claude Code and its mirrors keep tool-result and persisted-output

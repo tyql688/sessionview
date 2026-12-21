@@ -334,6 +334,16 @@ impl Indexer {
             .iter()
             .map(|(id, rows)| (id.as_str(), rows.as_slice()))
             .collect();
+        for parsed in &work.sessions {
+            image_service
+                .cache_embedded(&parsed.messages, &parsed.embedded_images)
+                .map_err(|e| {
+                    ServiceError::SyncProvider(
+                        work.provider_kind.key().to_owned(),
+                        format!("cannot cache embedded image: {e}"),
+                    )
+                })?;
+        }
         self.db
             .sync_provider_snapshot_with_token_stats(
                 &work.provider_kind,

@@ -318,6 +318,7 @@ impl InlineSubagent {
             .collect::<Vec<_>>()
             .join("\n");
         ParsedSession {
+            embedded_images: Default::default(),
             meta: SessionMeta {
                 id: format!("{}:{}", root.id, self.call_id),
                 provider: Provider::CommandCode,

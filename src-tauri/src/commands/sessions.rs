@@ -436,7 +436,7 @@ pub async fn is_favorite(session_id: String, state: AppState) -> CommandResult<b
 
 pub(crate) fn load_detail(session_id: &str, db: &Database) -> anyhow::Result<SessionDetail> {
     let meta = load_session_meta(db, session_id).map_err(anyhow::Error::msg)?;
-    let loaded = load_messages_from_provider(&meta.provider, session_id, &meta.source_path)?;
+    let loaded = load_messages_from_provider(db, &meta.provider, session_id, &meta.source_path)?;
     Ok(SessionDetail {
         meta,
         messages: loaded.messages,
@@ -462,8 +462,12 @@ pub(crate) fn load_messages_cached(
     }
 
     if meta.source_path.is_empty() {
-        let loaded =
-            load_messages_from_provider_or_canceled(&meta.provider, &meta.id, &meta.source_path)?;
+        let loaded = load_messages_from_provider_or_canceled(
+            &state.db,
+            &meta.provider,
+            &meta.id,
+            &meta.source_path,
+        )?;
         return Ok((
             Arc::new(loaded.messages),
             loaded.parse_warning_count,
@@ -478,7 +482,7 @@ pub(crate) fn load_messages_cached(
     let cached = state
         .session_cache
         .get_or_load(&session_cache_key(meta), &meta.source_path, mtime, || {
-            load_messages_from_provider(&meta.provider, &meta.id, &meta.source_path)
+            load_messages_from_provider(&state.db, &meta.provider, &meta.id, &meta.source_path)
         })
         .map_err(|error| {
             if load_cancel::is_canceled() {
@@ -538,14 +542,22 @@ fn hydrate_variant_names(sessions: &mut [SessionMeta]) {
 }
 
 pub(super) fn load_messages_from_provider(
+    db: &Database,
     provider: &Provider,
     session_id: &str,
     source_path: &str,
 ) -> anyhow::Result<crate::provider::LoadedSession> {
-    provider
+    let mut loaded = provider
         .require_runtime()?
         .load_messages(session_id, source_path)
-        .context("failed to load messages")
+        .context("failed to load messages")?;
+    crate::services::image_cache::ImageCacheService::new(db.data_dir())
+        .cache_embedded(
+            &loaded.messages,
+            &std::mem::take(&mut loaded.embedded_images),
+        )
+        .context("failed to cache session images")?;
+    Ok(loaded)
 }
 
 /// Like `load_messages_from_provider`, but if the parser bailed out due
@@ -554,6 +566,7 @@ pub(super) fn load_messages_from_provider(
 /// frontend sentinel check (`isLoadCanceledError`) suppresses the
 /// "failed to parse" toast on tab-switch races.
 fn load_messages_from_provider_or_canceled(
+    db: &Database,
     provider: &Provider,
     session_id: &str,
     source_path: &str,
@@ -561,7 +574,7 @@ fn load_messages_from_provider_or_canceled(
     if load_cancel::is_canceled() {
         return Err(canceled_error());
     }
-    match load_messages_from_provider(provider, session_id, source_path) {
+    match load_messages_from_provider(db, provider, session_id, source_path) {
         Ok(loaded) => {
             if load_cancel::is_canceled() {
                 Err(canceled_error())

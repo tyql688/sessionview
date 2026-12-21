@@ -273,6 +273,7 @@ pub(crate) fn parse_session(path: &Path, index: &SessionIndex) -> Option<ParsedS
         .unwrap_or(0);
 
     Some(ParsedSession {
+        embedded_images: Default::default(),
         meta,
         messages: accum.messages,
         content_text,

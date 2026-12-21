@@ -103,6 +103,7 @@ export function RemoteImage(props: { src: string; onPreview: (src: string, sourc
 }
 
 function InlineImage(props: { src: string; source: string; onPreview: (src: string, source: string) => void }) {
+  const { t } = useI18n();
   return (
     <div className="msg-image-wrap">
       <Button
@@ -110,11 +111,11 @@ function InlineImage(props: { src: string; source: string; onPreview: (src: stri
         type="button"
         className="msg-image-button h-auto p-0 active:translate-y-0"
         onClick={() => props.onPreview(props.src, props.source)}
-        title={describeImageSource(props.source)}
+        title={labelImageSource(props.source, t)}
       >
         <img
           src={props.src}
-          alt={describeImageSource(props.source)}
+          alt={labelImageSource(props.source, t)}
           className="msg-image is-ready"
           loading="lazy"
           decoding="async"
@@ -128,7 +129,7 @@ function InlineImage(props: { src: string; source: string; onPreview: (src: stri
 function ImageLoading(props: { source: string }) {
   const { t } = useI18n();
   return (
-    <div className="msg-image-state msg-image-loading" title={describeImageSource(props.source)}>
+    <div className="msg-image-state msg-image-loading" title={labelImageSource(props.source, t)}>
       <span className="msg-image-state-label">{t("common.loading")}</span>
       <span className="msg-image-state-source">{labelImageSource(props.source, t)}</span>
     </div>
@@ -138,7 +139,7 @@ function ImageLoading(props: { source: string }) {
 function ImageFallback(props: { source: string }) {
   const { t } = useI18n();
   return (
-    <div className="msg-image-state msg-image-fallback" title={describeImageSource(props.source)}>
+    <div className="msg-image-state msg-image-fallback" title={labelImageSource(props.source, t)}>
       <span className="msg-image-state-label">{t("common.imageLoadFailed")}</span>
       <span className="msg-image-state-source">{labelImageSource(props.source, t)}</span>
     </div>
@@ -165,7 +166,7 @@ export function ImagePreview(props: { src: string; source?: string; onClose: () 
           {props.source && (
             <div
               className="image-preview-meta"
-              title={describeImageSource(props.source)}
+              title={labelImageSource(props.source, t)}
               onClick={(e) => e.stopPropagation()}
             >
               {labelImageSource(props.source, t)}
@@ -191,7 +192,7 @@ export function ImagePreview(props: { src: string; source?: string; onClose: () 
 }
 
 function labelImageSource(source: string, t: (key: string) => string): string {
-  if (source.startsWith("data:")) {
+  if (source.startsWith("data:") || source.startsWith("sessionview-image:")) {
     return t("common.embeddedImage");
   }
 
@@ -207,11 +208,4 @@ function labelImageSource(source: string, t: (key: string) => string): string {
 
   const normalized = shortenHomePath(source).replace(/\\/g, "/");
   return normalized || source;
-}
-
-function describeImageSource(source: string): string {
-  if (source.startsWith("data:")) {
-    return "embedded image";
-  }
-  return shortenHomePath(source).replaceAll("\\", "/");
 }

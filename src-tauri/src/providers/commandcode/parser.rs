@@ -146,6 +146,7 @@ pub(crate) fn parse_session_file(path: &Path) -> Vec<ParsedSession> {
         .join("\n");
 
     let mut root = ParsedSession {
+        embedded_images: Default::default(),
         meta: SessionMeta {
             // Command Code's own catalog and `--session <id>` resolve the id
             // from `<id>.jsonl`; the duplicated header id is validated above

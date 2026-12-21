@@ -56,6 +56,7 @@ pub(super) struct PendingCodexUserMessage {
 /// skip flag used by subagent files) so the loop body can run against
 /// either a full file or a seeked tail reader without duplication.
 pub(super) struct CodexScanAccum {
+    embedded_images: crate::provider::EmbeddedImages,
     /// Metadata identities of validated physical history segments.
     history_segment_headers: std::collections::HashSet<(String, u64)>,
     owned_session_id: Option<String>,
@@ -150,6 +151,7 @@ impl CodexScanAccum {
             usage_start_ordinal: None,
             transcript_start_ordinal: None,
             target_is_subagent: false,
+            embedded_images: Default::default(),
             messages: Vec::new(),
             usage_events: Vec::new(),
             first_user_message: None,
@@ -505,6 +507,7 @@ impl CodexProvider {
         };
 
         Some(ParsedSession {
+            embedded_images: accum.embedded_images,
             meta,
             messages,
             content_text,
@@ -583,6 +586,7 @@ fn prime_tail_turn_context(path: &Path, start_offset: u64, accum: &mut CodexScan
 /// parse. The metadata bits (title / cwd / model) live on the DB-loaded
 /// `SessionMeta` and are not re-derived here.
 pub struct CodexTailResult {
+    pub embedded_images: crate::provider::EmbeddedImages,
     pub messages: Vec<Message>,
     pub parse_warning_count: u32,
     pub last_timestamp: Option<String>,
@@ -683,6 +687,7 @@ pub(crate) fn parse_session_tail(path: &Path, target_messages: usize) -> Option<
     }
 
     Some(CodexTailResult {
+        embedded_images: accum.embedded_images,
         messages: accum.messages,
         parse_warning_count: accum.parse_warning_count,
         last_timestamp: accum.last_timestamp,

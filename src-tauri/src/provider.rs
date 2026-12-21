@@ -7,6 +7,7 @@ mod tokens;
 mod traits;
 pub mod util;
 
+pub use crate::services::image_cache::EmbeddedImages;
 pub use catalog::*;
 pub use state::*;
 pub use tokens::*;

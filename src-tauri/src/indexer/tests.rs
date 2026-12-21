@@ -224,6 +224,7 @@ fn compute_token_stats_with_catalog_dedup(
 
 fn make_session(meta_model: Option<&str>, messages: Vec<Message>) -> ParsedSession {
     ParsedSession {
+        embedded_images: Default::default(),
         meta: SessionMeta {
             id: "session-1".into(),
             provider: Provider::Claude,

@@ -84,8 +84,8 @@ pub async fn detect_terminal() -> String {
 }
 
 #[tauri::command]
-pub async fn read_image_base64(path: String) -> CommandResult<String> {
-    super::read_image_base64(path).await
+pub async fn read_image_base64(path: String, state: State<'_, AppState>) -> CommandResult<String> {
+    super::read_image_base64(path, state.inner().clone()).await
 }
 
 #[tauri::command]

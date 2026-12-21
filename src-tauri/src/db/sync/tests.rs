@@ -113,6 +113,7 @@ fn replace_token_stats_clears_existing_rows_when_empty() {
     db.sync_provider_snapshot(
         &Provider::Claude,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: meta.clone(),
             messages: Vec::new(),
             content_text: String::new(),
@@ -172,6 +173,7 @@ fn provider_snapshot_rolls_back_when_token_stats_fail() {
 
     let meta = sample_meta("session-atomic");
     let parsed = ParsedSession {
+        embedded_images: Default::default(),
         meta: meta.clone(),
         messages: Vec::new(),
         content_text: String::new(),
@@ -239,6 +241,7 @@ fn clear_usage_stats_preserves_sessions() {
     db.sync_provider_snapshot(
         &Provider::Claude,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: meta.clone(),
             messages: Vec::new(),
             content_text: String::new(),
@@ -294,6 +297,7 @@ fn clear_usage_stats_resets_source_mtime_so_next_scan_reparses() {
     db.sync_provider_snapshot(
         &Provider::Claude,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: meta.clone(),
             messages: Vec::new(),
             content_text: String::new(),
@@ -354,6 +358,7 @@ fn child_session_counts_returns_counts_for_requested_parents() {
     ]
     .into_iter()
     .map(|meta| ParsedSession {
+        embedded_images: Default::default(),
         meta,
         messages: Vec::new(),
         content_text: String::new(),
@@ -391,6 +396,7 @@ fn parent_backfills_child_when_parser_declares_child_ids() {
     db.sync_provider_snapshot(
         &Provider::Antigravity,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: child_meta.clone(),
             messages: Vec::new(),
             content_text: String::new(),
@@ -419,6 +425,7 @@ fn parent_backfills_child_when_parser_declares_child_ids() {
     db.sync_provider_snapshot(
         &Provider::Antigravity,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: parent_meta.clone(),
             messages: Vec::new(),
             content_text: String::new(),
@@ -443,6 +450,7 @@ fn parent_backfills_child_when_parser_declares_child_ids() {
     db.sync_provider_snapshot(
         &Provider::Antigravity,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: child_meta.clone(),
             messages: Vec::new(),
             content_text: "Child updated content".into(),
@@ -479,6 +487,7 @@ fn pi_upsert_clears_stale_parent_when_parser_no_longer_resolves_it() {
     db.sync_provider_snapshot(
         &Provider::Pi,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: child_meta.clone(),
             messages: Vec::new(),
             content_text: String::new(),
@@ -502,6 +511,7 @@ fn pi_upsert_clears_stale_parent_when_parser_no_longer_resolves_it() {
     db.sync_provider_snapshot(
         &Provider::Pi,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: child_meta,
             messages: Vec::new(),
             content_text: String::new(),
@@ -543,6 +553,7 @@ fn upsert_does_not_relink_when_child_already_has_parent() {
         &Provider::Antigravity,
         &[
             ParsedSession {
+                embedded_images: Default::default(),
                 meta: child_meta,
                 messages: Vec::new(),
                 content_text: String::new(),
@@ -552,6 +563,7 @@ fn upsert_does_not_relink_when_child_already_has_parent() {
                 source_mtime: 0,
             },
             ParsedSession {
+                embedded_images: Default::default(),
                 meta: true_parent_meta,
                 messages: Vec::new(),
                 content_text: String::new(),
@@ -573,6 +585,7 @@ fn upsert_does_not_relink_when_child_already_has_parent() {
     db.sync_provider_snapshot(
         &Provider::Antigravity,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: other_meta,
             messages: Vec::new(),
             content_text: String::new(),
@@ -727,6 +740,7 @@ fn db_with_session(content: &str) -> (TempDir, Database) {
     db.sync_provider_snapshot(
         &Provider::Claude,
         &[ParsedSession {
+            embedded_images: Default::default(),
             meta: sample_meta("session-fts"),
             messages: Vec::new(),
             content_text: content.to_string(),
@@ -889,6 +903,7 @@ fn aggressive_sync_only_deletes_sessions_whose_source_file_is_gone() {
     meta_alive.source_path = existing_source.to_string_lossy().into_owned();
 
     let as_parsed = |meta: &SessionMeta| ParsedSession {
+        embedded_images: Default::default(),
         meta: meta.clone(),
         messages: Vec::new(),
         content_text: "hello".into(),
@@ -937,6 +952,7 @@ fn compact_if_bloated_skips_lean_files_and_shrinks_after_mass_delete() {
     let filler = "searchable content ".repeat(2000);
     let parsed: Vec<ParsedSession> = (0..200)
         .map(|i| ParsedSession {
+            embedded_images: Default::default(),
             meta: sample_meta(&format!("bloat-{i}")),
             messages: Vec::new(),
             content_text: filler.clone(),
@@ -981,6 +997,7 @@ fn compact_if_bloated_merges_an_fts_index_grown_by_rewrites() {
     let snapshot = |round: usize| -> Vec<ParsedSession> {
         (0..100)
             .map(|i| ParsedSession {
+                embedded_images: Default::default(),
                 meta: sample_meta(&format!("churn-{i}")),
                 messages: Vec::new(),
                 content_text: format!("round{round} words{i} ").repeat(400),

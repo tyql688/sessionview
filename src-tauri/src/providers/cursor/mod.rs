@@ -216,6 +216,7 @@ impl CursorProvider {
         let message_count = messages.len() as u32;
 
         Some(ParsedSession {
+            embedded_images: Default::default(),
             meta: SessionMeta {
                 id: session_id,
                 provider: Provider::Cursor,

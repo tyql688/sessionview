@@ -406,6 +406,7 @@ impl SessionProvider for OpenCodeProvider {
                     let session_branch = branch_map.get(&id).cloned();
 
                     ParsedSession {
+                        embedded_images: Default::default(),
                         meta: SessionMeta {
                             id,
                             provider: Provider::OpenCode,

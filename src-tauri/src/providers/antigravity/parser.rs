@@ -132,6 +132,7 @@ pub(super) fn parse_with_workspaces(
     };
 
     Some(ParsedSession {
+        embedded_images: Default::default(),
         meta,
         messages: accum.messages,
         content_text,

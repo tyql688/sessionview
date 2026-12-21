@@ -1643,6 +1643,7 @@ pub fn parse_session_file(path: &Path) -> Option<ParsedSession> {
     let content_text = state.content_parts.join("\n");
     let meta = assemble_session_meta(path, &header, &state, file_size, source_mtime);
     Some(ParsedSession {
+        embedded_images: Default::default(),
         meta,
         messages: state.messages,
         content_text,

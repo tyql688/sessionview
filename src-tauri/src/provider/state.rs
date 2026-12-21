@@ -93,6 +93,7 @@ pub fn source_state_matches(path: &Path, known: &SourceState) -> bool {
 
 #[derive(Clone)]
 pub struct ParsedSession {
+    pub embedded_images: super::EmbeddedImages,
     pub meta: SessionMeta,
     pub messages: Vec<Message>,
     pub content_text: String,
@@ -134,6 +135,7 @@ pub struct ParsedSession {
 /// warning count access the field directly.
 #[derive(Debug, Clone)]
 pub struct LoadedSession {
+    pub embedded_images: super::EmbeddedImages,
     pub messages: Vec<Message>,
     pub parse_warning_count: u32,
     pub token_totals: TokenTotals,
@@ -148,6 +150,7 @@ impl LoadedSession {
         let token_totals = token_totals_from_messages(&messages);
         Self {
             messages,
+            embedded_images: Default::default(),
             parse_warning_count,
             token_totals,
         }
@@ -161,6 +164,7 @@ impl LoadedSession {
         };
         Self {
             messages: parsed.messages,
+            embedded_images: parsed.embedded_images,
             parse_warning_count: parsed.parse_warning_count,
             token_totals,
         }

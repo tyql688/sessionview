@@ -385,6 +385,7 @@ pub(crate) fn parse_session(
     let message_count = messages.len() as u32;
 
     Some(ParsedSession {
+        embedded_images: Default::default(),
         meta: SessionMeta {
             id: file_id,
             provider: Provider::Cursor,

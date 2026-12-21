@@ -31,6 +31,7 @@ pub use content::resolve_persisted_outputs;
 
 /// Shared mutable state threaded through the per-message-type handlers.
 struct ParseState {
+    embedded_images: crate::provider::EmbeddedImages,
     messages: Vec<Message>,
     content_parts: Vec<String>,
     first_user_message: Option<String>,
@@ -90,6 +91,7 @@ impl ScanAccum {
     fn new() -> Self {
         Self {
             state: ParseState {
+                embedded_images: Default::default(),
                 messages: Vec::new(),
                 content_parts: Vec::new(),
                 first_user_message: None,
@@ -488,6 +490,7 @@ pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
         .unwrap_or(0);
 
     Some(ParsedSession {
+        embedded_images: state.embedded_images,
         meta,
         messages: state.messages,
         content_text,
@@ -502,6 +505,7 @@ pub fn parse_session_file(path: &PathBuf) -> Option<ParsedSession> {
 /// metadata bits the caller needs to assemble a `SessionMessagesWindow`
 /// without re-parsing the whole file.
 pub struct ClaudeTailResult {
+    pub embedded_images: crate::provider::EmbeddedImages,
     pub messages: Vec<Message>,
     pub parse_warning_count: u32,
     pub last_timestamp: Option<String>,
@@ -563,6 +567,7 @@ pub(crate) fn parse_session_tail(path: &Path, target_messages: usize) -> Option<
     }
 
     Some(ClaudeTailResult {
+        embedded_images: accum.state.embedded_images,
         messages: accum.state.messages,
         parse_warning_count: accum.state.parse_warning_count,
         last_timestamp: accum.last_timestamp,

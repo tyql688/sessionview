@@ -1,9 +1,61 @@
 use std::path::{Path, PathBuf};
+use std::{collections::HashMap, io::Write, sync::Arc};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
 use crate::models::Message;
 use crate::services::image_markers::{extract_image_source_segments, extract_path_from_segment};
+
+pub(crate) const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const EMBEDDED_PREFIX: &str = "sessionview-image:";
+
+/// Image bytes stay outside the transcript and are addressed by their content.
+#[derive(Clone, Debug, Default)]
+pub struct EmbeddedImages(HashMap<String, Arc<[u8]>>);
+
+impl EmbeddedImages {
+    pub(crate) fn source(&mut self, encoded: &str) -> Option<String> {
+        if encoded.len() > (MAX_IMAGE_BYTES as usize).div_ceil(3) * 4 {
+            log::warn!("skipping embedded image larger than {MAX_IMAGE_BYTES} bytes");
+            return None;
+        }
+        let bytes = STANDARD
+            .decode(encoded)
+            .inspect_err(|e| log::warn!("invalid embedded image encoding: {e}"))
+            .ok()?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            log::warn!("skipping embedded image larger than {MAX_IMAGE_BYTES} bytes");
+            return None;
+        }
+        let Some(kind) = infer::get(&bytes).filter(|k| k.mime_type().starts_with("image/")) else {
+            log::warn!("skipping embedded attachment with unrecognized image format");
+            return None;
+        };
+        let digest = base16ct::lower::encode_string(&Sha256::digest(&bytes));
+        let key = format!("{EMBEDDED_PREFIX}{digest}.{}", kind.extension());
+        self.0.entry(key.clone()).or_insert_with(|| bytes.into());
+        Some(key)
+    }
+
+    pub(crate) fn image_marker(&mut self, source: &str) -> String {
+        if source.starts_with("data:") {
+            return source
+                .strip_prefix("data:image/")
+                .and_then(|s| s.split_once(";base64,"))
+                .and_then(|(_, encoded)| self.source(encoded))
+                .map_or_else(
+                    || "[Image]".to_owned(),
+                    |key| format!("[Image: source: {key}]"),
+                );
+        }
+        format!("[Image: source: {source}]")
+    }
+
+    pub(crate) fn contains_marker(&self, marker: &str) -> bool {
+        extract_path_from_segment(marker).is_some_and(|key| self.0.contains_key(key))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Path extraction
@@ -47,6 +99,39 @@ pub(crate) struct ImageCacheService {
 }
 
 impl ImageCacheService {
+    pub(crate) fn cache_embedded(
+        &self,
+        messages: &[Message],
+        images: &EmbeddedImages,
+    ) -> std::io::Result<()> {
+        if images.0.is_empty() {
+            return Ok(());
+        }
+        for source in extract_image_paths(messages) {
+            let Some(bytes) = images.0.get(&source) else {
+                continue;
+            };
+            let target = self.cache_dir.join(Self::cache_name(&source));
+            if target.is_file() {
+                continue;
+            }
+            std::fs::create_dir_all(&self.cache_dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.cache_dir)?;
+            tmp.write_all(bytes)?;
+            if let Err(e) = tmp.persist_noclobber(target)
+                && e.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(e.error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn allows_cached_file(&self, file: &Path) -> bool {
+        self.cache_dir
+            .canonicalize()
+            .is_ok_and(|dir| file.parent() == Some(dir.as_path()))
+    }
     pub(crate) fn new(data_dir: &Path) -> Self {
         Self {
             cache_dir: data_dir.join("images"),

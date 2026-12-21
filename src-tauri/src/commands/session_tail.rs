@@ -63,13 +63,15 @@ pub(super) fn try_tail_fast_path(
     // Run the provider's tail parser (resolved above). It returns the
     // common shape — messages + parse warnings — projected from each
     // provider's distinct result type by the adapter in `tail_parser_for`.
-    let (tail_messages, parse_warning_count) = match parse_tail(&path, target_messages) {
+    let (tail_messages, parse_warning_count, images) = match parse_tail(&path, target_messages) {
         Some(tail) => tail,
         None => return Ok(None),
     };
     if crate::services::load_cancel::is_canceled() {
         return Err(canceled_error());
     }
+    crate::services::image_cache::ImageCacheService::new(state.db.data_dir())
+        .cache_embedded(&tail_messages, &images)?;
 
     // Trust the DB's stored message count when we have it — it's what
     // the indexer wrote after the last full parse. Falls back to the
@@ -108,7 +110,8 @@ pub(super) fn try_tail_fast_path(
 /// trailing messages plus the per-record parse-warning count, or `None`
 /// when the tail came up empty / unreadable (caller falls back to the
 /// full parse).
-type TailParseFn = fn(&Path, usize) -> Option<(Vec<Message>, u32)>;
+type TailWindow = (Vec<Message>, u32, crate::provider::EmbeddedImages);
+type TailParseFn = fn(&Path, usize) -> Option<TailWindow>;
 
 /// Map a provider to its tail-parser adapter, or `None` for providers
 /// that don't expose a line-tail entry point (OpenCode is SQLite-backed;
@@ -132,24 +135,34 @@ fn tail_parser_for(provider: &Provider) -> Option<TailParseFn> {
     }
 }
 
-fn claude_tail(path: &Path, target_messages: usize) -> Option<(Vec<Message>, u32)> {
-    crate::providers::claude::parser::parse_session_tail(path, target_messages)
-        .map(|tail| (tail.messages, tail.parse_warning_count))
+fn claude_tail(path: &Path, target_messages: usize) -> Option<TailWindow> {
+    crate::providers::claude::parser::parse_session_tail(path, target_messages).map(|tail| {
+        (
+            tail.messages,
+            tail.parse_warning_count,
+            tail.embedded_images,
+        )
+    })
 }
 
-fn codex_tail(path: &Path, target_messages: usize) -> Option<(Vec<Message>, u32)> {
-    crate::providers::codex::parser::parse_session_tail(path, target_messages)
-        .map(|tail| (tail.messages, tail.parse_warning_count))
+fn codex_tail(path: &Path, target_messages: usize) -> Option<TailWindow> {
+    crate::providers::codex::parser::parse_session_tail(path, target_messages).map(|tail| {
+        (
+            tail.messages,
+            tail.parse_warning_count,
+            tail.embedded_images,
+        )
+    })
 }
 
-fn antigravity_tail(path: &Path, target_messages: usize) -> Option<(Vec<Message>, u32)> {
+fn antigravity_tail(path: &Path, target_messages: usize) -> Option<TailWindow> {
     crate::providers::antigravity::parser::parse_session_tail(path, target_messages)
-        .map(|tail| (tail.messages, tail.parse_warning_count))
+        .map(|tail| (tail.messages, tail.parse_warning_count, Default::default()))
 }
 
-fn kimi_tail(path: &Path, target_messages: usize) -> Option<(Vec<Message>, u32)> {
+fn kimi_tail(path: &Path, target_messages: usize) -> Option<TailWindow> {
     crate::providers::kimi::parser::parse_session_tail(path, target_messages)
-        .map(|tail| (tail.messages, tail.parse_warning_count))
+        .map(|tail| (tail.messages, tail.parse_warning_count, Default::default()))
 }
 
 /// Fire-and-forget background full parse that overwrites the in-memory
@@ -179,7 +192,12 @@ fn schedule_full_parse_promote(
             state
                 .session_cache
                 .get_or_load(&cache_key, &meta.source_path, mtime, || {
-                    load_messages_from_provider(&meta.provider, &meta.id, &meta.source_path)
+                    load_messages_from_provider(
+                        &state.db,
+                        &meta.provider,
+                        &meta.id,
+                        &meta.source_path,
+                    )
                 });
         if let Err(error) = promoted {
             log::warn!(

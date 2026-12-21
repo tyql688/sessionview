@@ -69,6 +69,7 @@ pub(crate) fn parse_session_file(path: &Path) -> Option<ParsedSession> {
         .collect::<Vec<_>>()
         .join("\n");
     Some(ParsedSession {
+        embedded_images: Default::default(),
         meta,
         messages,
         content_text,

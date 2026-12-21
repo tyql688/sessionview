@@ -120,10 +120,13 @@ pub struct Database {
     write_conn: Mutex<Connection>,
     read_pool: Vec<Mutex<Connection>>,
     read_cursor: AtomicUsize,
-    db_path: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
 }
 
 impl Database {
+    pub(crate) fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
     /// Acquire the write connection lock, recovering from mutex poisoning.
     fn lock_write(&self) -> Result<std::sync::MutexGuard<'_, Connection>, rusqlite::Error> {
         self.write_conn.lock().map_err(|_| {
@@ -488,7 +491,7 @@ impl Database {
             write_conn: Mutex::new(write_conn),
             read_pool,
             read_cursor: AtomicUsize::new(0),
-            db_path,
+            data_dir: data_dir.to_path_buf(),
         })
     }
 }

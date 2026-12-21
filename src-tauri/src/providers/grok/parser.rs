@@ -347,6 +347,7 @@ pub(crate) fn parse_session_file(chat_path: &Path) -> Option<ParsedSession> {
         .join("\n");
 
     Some(ParsedSession {
+        embedded_images: Default::default(),
         meta,
         messages,
         content_text,

@@ -210,6 +210,7 @@ mod tests {
 
     fn parsed_session(meta: SessionMeta, content_text: String) -> ParsedSession {
         ParsedSession {
+            embedded_images: Default::default(),
             meta,
             messages: Vec::new(),
             content_text,

@@ -124,12 +124,13 @@ impl Database {
                 log::warn!("db_size_bytes lock_read failed: {error}");
             }
         }
-        match std::fs::metadata(&self.db_path) {
+        let db_path = self.data_dir.join("sessions.db");
+        match std::fs::metadata(&db_path) {
             Ok(metadata) => metadata.len(),
             Err(error) => {
                 log::warn!(
                     "db_size_bytes fallback metadata failed for '{}': {error}",
-                    self.db_path.display()
+                    db_path.display()
                 );
                 0
             }

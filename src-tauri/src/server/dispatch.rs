@@ -212,7 +212,7 @@ pub async fn dispatch(state: AppState, command: &str, raw: Value) -> Result<Valu
         "toggle_favorite" => ok(commands::toggle_favorite(arg(a, "sessionId")?, state).await?),
         "list_favorites" => ok(commands::list_favorites(state).await?),
         "is_favorite" => ok(commands::is_favorite(arg(a, "sessionId")?, state).await?),
-        "read_image_base64" => ok(commands::read_image_base64(arg(a, "path")?).await?),
+        "read_image_base64" => ok(commands::read_image_base64(arg(a, "path")?, state).await?),
         "read_tool_result_text" => ok(commands::read_tool_result_text(arg(a, "path")?).await?),
         "open_in_folder" => ok(commands::open_in_folder(arg(a, "path")?).await?),
         "get_usage_stats" => ok(commands::get_usage_stats(

@@ -409,6 +409,7 @@ pub(crate) fn parse_session_file(
             cache_write_tokens: token_totals.cache_write_tokens,
         };
         out.push(ParsedSession {
+            embedded_images: Default::default(),
             meta,
             messages: accum.messages,
             content_text: accum.content_parts.join("\n"),

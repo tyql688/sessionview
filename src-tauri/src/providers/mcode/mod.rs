@@ -458,6 +458,7 @@ impl SessionProvider for McodeProvider {
 
         let token_totals = crate::provider::token_totals_from_usage_events(&parsed.usage_events);
         Ok(LoadedSession::from_parsed(ParsedSession {
+            embedded_images: Default::default(),
             meta: SessionMeta {
                 id: session_id.to_string(),
                 provider: Provider::Mcode,
@@ -633,6 +634,7 @@ impl SessionRow {
         };
 
         Ok(ParsedSession {
+            embedded_images: Default::default(),
             meta,
             messages: Vec::new(),
             content_text,

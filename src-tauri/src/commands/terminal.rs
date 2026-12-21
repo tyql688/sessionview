@@ -270,6 +270,7 @@ mod tests {
         let db = Database::open(dir.path()).unwrap();
         let provider = metas[0].provider.clone();
         let parsed = metas.map(|meta| ParsedSession {
+            embedded_images: Default::default(),
             meta,
             messages: Vec::new(),
             content_text: String::new(),
