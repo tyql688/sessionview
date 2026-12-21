@@ -277,49 +277,7 @@ impl Database {
         )?;
         register_content_function(&write_conn)?;
 
-        // Stats are derived: drop the pre-bucket shape and reset the totals
-        // and `source_mtime` so the next scan rebuilds them. The probe stays
-        // outside the transaction — taking the write lock on every open makes
-        // startup fail with SQLITE_BUSY while the other process indexes — and
-        // the re-check inside keeps two upgrading processes from both acting.
-        if has_legacy_date_stats(&write_conn)? {
-            write_conn.execute_batch("BEGIN IMMEDIATE")?;
-            let migration = (|| -> Result<(), rusqlite::Error> {
-                if has_legacy_date_stats(&write_conn)? {
-                    write_conn.execute_batch(
-                        "DROP TABLE IF EXISTS session_token_stats;
-                         UPDATE sessions SET
-                            input_tokens = 0,
-                            output_tokens = 0,
-                            cache_read_tokens = 0,
-                            cache_write_tokens = 0,
-                            source_mtime = 0;",
-                    )?;
-                }
-                Ok(())
-            })();
-            match migration {
-                Ok(()) => write_conn.execute_batch("COMMIT")?,
-                Err(err) => {
-                    let _ = write_conn.execute_batch("ROLLBACK");
-                    return Err(err);
-                }
-            }
-        }
-
-        // Same probe / re-check-under-lock shape as above. The freed text
-        // pages return to the freelist; `compact_if_bloated` reclaims them
-        // after the next index pass.
-        if has_plain_content(&write_conn)? {
-            let transaction =
-                rusqlite::Transaction::new_unchecked(&write_conn, TransactionBehavior::Immediate)?;
-            if has_plain_content(&transaction)? {
-                compress_plain_content(&transaction)?;
-            }
-            transaction.commit()?;
-        }
-
-        write_conn.execute_batch(&format!(
+        let schema = format!(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id                 TEXT PRIMARY KEY,
                 provider           TEXT NOT NULL,
@@ -419,7 +377,34 @@ impl Database {
                 DELETE FROM session_tool_stats WHERE session_id = OLD.id;
                 DELETE FROM session_tool_index WHERE session_id = OLD.id;
             END;",
-        ))?;
+        );
+
+        // Keep the stats rebuild and content migration atomic. SQLite checks
+        // every trigger on ALTER TABLE, so the stats table must exist before
+        // compressing content, including when a migration resumes mid-upgrade.
+        if has_legacy_date_stats(&write_conn)? || has_plain_content(&write_conn)? {
+            let tx =
+                rusqlite::Transaction::new_unchecked(&write_conn, TransactionBehavior::Immediate)?;
+            if has_legacy_date_stats(&tx)? {
+                tx.execute_batch(
+                    "DROP TRIGGER IF EXISTS trg_token_stats_cascade;
+                     DROP TABLE session_token_stats;
+                     UPDATE sessions SET
+                        input_tokens = 0,
+                        output_tokens = 0,
+                        cache_read_tokens = 0,
+                        cache_write_tokens = 0,
+                        source_mtime = 0;",
+                )?;
+            }
+            tx.execute_batch(&schema)?;
+            if has_plain_content(&tx)? {
+                compress_plain_content(&tx)?;
+            }
+            tx.commit()?;
+        } else {
+            write_conn.execute_batch(&schema)?;
+        }
 
         // Additive migration: retain old totals until each provider is repriced.
         // Recheck under the write lock so simultaneous new-version opens agree.
@@ -549,6 +534,52 @@ mod tests {
             .into_iter()
             .map(|result| (result.session.id, result.snippet))
             .collect()
+    }
+
+    #[test]
+    fn open_upgrades_date_stats_and_plain_content_even_after_an_interrupted_migration() {
+        for interrupted in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+            conn.execute_batch(PLAIN_CONTENT_SCHEMA).unwrap();
+            conn.execute_batch(
+                "UPDATE sessions SET source_path = 'example.jsonl';
+                 CREATE TABLE session_token_stats (session_id TEXT, date TEXT, model TEXT);
+                 CREATE TRIGGER trg_token_stats_cascade AFTER DELETE ON sessions BEGIN
+                     DELETE FROM session_token_stats WHERE session_id = OLD.id;
+                 END;",
+            )
+            .unwrap();
+            if interrupted {
+                conn.execute_batch("DROP TABLE session_token_stats")
+                    .unwrap();
+            } else {
+                conn.execute_batch("UPDATE sessions SET input_tokens = 20, source_mtime = 42")
+                    .unwrap();
+            }
+            drop(conn);
+
+            let db = Database::open(dir.path()).unwrap();
+            assert_eq!(search(&db, "alpha").len(), 1);
+            assert_eq!(db.list_favorites().unwrap()[0].title, "Renamed");
+            assert_eq!(db.get_session(SESSION_ID).unwrap().unwrap().input_tokens, 0);
+            assert_eq!(
+                db.source_states_for_provider("claude").unwrap()["example.jsonl"].mtime,
+                0
+            );
+            drop(db);
+            let db = Database::open(dir.path()).unwrap();
+            db.with_transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO session_token_stats (session_id, bucket, model) VALUES (?1, 900, 'test')",
+                    [SESSION_ID],
+                )?;
+                conn.execute("DELETE FROM sessions WHERE id = ?1", [SESSION_ID])?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(db.get_session_token_totals(SESSION_ID).unwrap().is_none());
+        }
     }
 
     #[test]
