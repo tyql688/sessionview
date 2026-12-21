@@ -4,12 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing published release tag to publish to npm (vX.Y.Z)
-        required: true
-        type: string
 
 permissions:
   contents: write
@@ -18,12 +12,11 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -205,7 +198,6 @@ jobs:
         run: find src-tauri/target -maxdepth 5 -type f \( -name "*.dmg" -o -name "*.tar.gz" -o -name "*.sig" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.exe" \) 2>/dev/null || true
 
   build-headless:
-    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -364,106 +356,9 @@ jobs:
             - **macOS**: `SessionView-${{ github.ref_name }}-macOS.dmg`
             - **Windows**: `SessionView-${{ github.ref_name }}-Windows.exe`
             - **Linux**: `SessionView-${{ github.ref_name }}-Linux-x86_64.AppImage` / `.deb`
-            - **Headless server**: `npx sessionview` (binaries: `sessionview-headless-*`)
+            - **Headless server** — download the `sessionview-headless-*` binary for your platform and its matching `.sha256` file.
 
             > `.tar.gz` files are for Tauri auto-updater only.
           files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  publish-npm:
-    runs-on: ubuntu-22.04
-    needs: publish-release
-    if: ${{ !cancelled() && (needs.publish-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-    steps:
-      - name: Validate release tag
-        run: |
-          set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a release tag in vX.Y.Z format." >&2
-            exit 1
-          fi
-
-      - uses: actions/checkout@v5
-        with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-
-      - name: Install npm with OIDC support
-        run: npm install --global npm@11
-
-      - name: Download headless artifacts
-        if: github.event_name == 'push'
-        uses: actions/download-artifact@v5
-        with:
-          pattern: headless-*
-          path: headless-binaries
-          merge-multiple: true
-
-      - name: Download published headless binaries
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != "false" ]; then
-            echo "The release must be published before publishing its npm packages." >&2
-            exit 1
-          fi
-          gh release download "$RELEASE_TAG" --pattern 'sessionview-headless-*' --dir headless-binaries
-
-      - name: Generate npm packages
-        run: |
-          set -euo pipefail
-          VERSION="${RELEASE_TAG#v}"
-          node npm/scripts/generate-platform-packages.mjs "$VERSION" headless-binaries npm-dist
-          node <<'NODE'
-          const expected = Object.keys(require('./npm/sessionview/package.json').optionalDependencies);
-          const { version, optionalDependencies } = require('./npm-dist/sessionview/package.json');
-          const missing = expected.filter(name => optionalDependencies?.[name] !== version);
-          if (!expected.length || missing.length) {
-            throw new Error(`Incomplete platform packages for ${version}: ${missing.join(', ')}`);
-          }
-          NODE
-
-      - name: Publish to npm
-        run: |
-          set -euo pipefail
-          # Platform packages first so the main package never references
-          # versions that do not exist yet. Skip already-published versions
-          # so a partial-failure rerun completes instead of tripping on
-          # publish conflicts.
-          VERSION="${RELEASE_TAG#v}"
-          publish() {
-            local name
-            name=$(node -p "require('./$1/package.json').name")
-            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
-              echo "$name@$VERSION already published — skipping"
-              return 0
-            fi
-            (cd "$1" && npm publish --access public)
-          }
-          # A registry-side rejection of one platform package (npm's spam
-          # filter has blocked creating sessionview-win32-x64 since 0.7.0)
-          # must not stop the remaining packages or the main launcher:
-          # missing optionalDependencies degrade to a per-platform install
-          # warning. Publish everything we can, then fail the job so the
-          # gap stays visible and a rerun can fill it.
-          FAILED=()
-          for dir in npm-dist/sessionview-*; do
-            publish "$dir" || FAILED+=("$dir")
-          done
-          publish npm-dist/sessionview || FAILED+=("npm-dist/sessionview")
-          if [ "${#FAILED[@]}" -gt 0 ]; then
-            echo "Failed to publish: ${FAILED[*]}"
-            exit 1
-          fi
