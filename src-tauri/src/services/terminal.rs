@@ -27,11 +27,7 @@ pub(crate) fn launch_terminal(
 
     #[cfg(target_os = "windows")]
     {
-        match target {
-            "powershell" => launch_windows_powershell(command, cwd),
-            "cmd" => launch_windows_cmd(command, cwd),
-            _ => launch_windows_terminal(command, cwd),
-        }
+        launch_windows_terminal(target, command, cwd)
     }
 
     #[cfg(target_os = "linux")]
@@ -337,103 +333,56 @@ fn escape_osascript(value: &str) -> String {
         .replace('\r', "")
 }
 
-// --- Windows terminal launchers ---
-// Use `cmd /C start` with CREATE_NO_WINDOW to launch terminals cleanly, and
-// generate platform-correct command syntax for each shell (PowerShell vs CMD).
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-#[cfg(target_os = "windows")]
-fn launch_windows_terminal(command: &str, cwd: Option<&str>) -> anyhow::Result<()> {
-    // Windows Terminal: `wt cmd /K <bat_command>`
-    // Uses cmd as inner shell so it works regardless of WT default profile.
-    let bat_cmd = build_cmd_command(command, cwd);
-    run_windows_start(&["wt", "cmd", "/K", &bat_cmd], "Windows Terminal")
-}
-
-#[cfg(target_os = "windows")]
-fn launch_windows_powershell(command: &str, cwd: Option<&str>) -> anyhow::Result<()> {
-    let ps_cmd = build_powershell_command(command, cwd);
-    run_windows_start(
-        &["powershell", "-NoExit", "-Command", &ps_cmd],
-        "PowerShell",
-    )
-}
-
-#[cfg(target_os = "windows")]
-fn launch_windows_cmd(command: &str, cwd: Option<&str>) -> anyhow::Result<()> {
-    // Write a temp .bat file to avoid `&&` being parsed by the outer cmd in
-    // `cmd /C start "" cmd /K "cd /d ... && ..."`. Inlining the command is
-    // not viable: resume commands may contain quotes/`&`/`%` and the
-    // double-layer cmd quoting is unreliable.
-    // Name includes a timestamp so a recycled PID never picks up a stale file.
-    let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
-    let bat_path =
-        std::env::temp_dir().join(format!("sessionview_{}_{nanos}.bat", std::process::id()));
-    let mut bat = String::from("@echo off\r\n");
-    if let Some(dir) = cwd
-        && !dir.is_empty()
-    {
-        bat.push_str(&format!("cd /d \"{}\"\r\n", dir));
-    }
-    bat.push_str(command);
-    bat.push_str("\r\n");
-    std::fs::write(&bat_path, &bat).context("failed to write temp script")?;
-
-    let bat_str = bat_path.to_string_lossy().to_string();
-    let result = run_windows_start(&["cmd", "/K", &bat_str], "Command Prompt");
-
-    // The spawned cmd reads the script once at startup; delete it shortly
-    // after (detached — do not block the command on terminal lifetime).
-    // Also runs when the launch failed, so failures don't leak the file.
-    // The delay only needs to outlive terminal startup on a slow machine.
-    const TEMP_SCRIPT_CLEANUP_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
-    std::thread::spawn(move || {
-        std::thread::sleep(TEMP_SCRIPT_CLEANUP_DELAY);
-        if let Err(e) = std::fs::remove_file(&bat_path) {
-            log::warn!("failed to remove temp script {}: {e}", bat_path.display());
+/// Pass the project directory through the process API so shell expansion,
+/// wildcard characters and the console code page cannot alter it.
+#[cfg(any(windows, test))]
+fn windows_terminal_process(target: &str, cwd: Option<&str>) -> Command {
+    let mut process = match target {
+        "powershell" => {
+            let mut shell = Command::new("powershell.exe");
+            shell.args(["-NoExit", "-Command"]);
+            shell
         }
-    });
-
-    result
+        "cmd" => {
+            let mut shell = Command::new("cmd.exe");
+            shell.args(["/D", "/K"]);
+            shell
+        }
+        _ => {
+            let mut terminal = Command::new("wt.exe");
+            if let Some(dir) = cwd {
+                terminal.args(["-d", dir]);
+            }
+            terminal.args(["cmd.exe", "/D", "/K"]);
+            return terminal;
+        }
+    };
+    if let Some(dir) = cwd {
+        process.current_dir(dir);
+    }
+    process
 }
 
-/// Launch a Windows terminal via `cmd /C start` with CREATE_NO_WINDOW to avoid
-/// a flash of a console window from the parent process.
-#[cfg(target_os = "windows")]
-fn run_windows_start(args: &[&str], terminal_name: &str) -> anyhow::Result<()> {
-    let mut cmd = Command::new("cmd");
-    cmd.arg("/C").arg("start").arg("").args(args);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn()
-        .with_context(|| format!("failed to launch {terminal_name}"))?;
+#[cfg(windows)]
+fn launch_windows_terminal(target: &str, command: &str, cwd: Option<&str>) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+    let mut process = windows_terminal_process(target, cwd);
+    if matches!(target, "powershell" | "cmd") {
+        process.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    if target == "powershell" {
+        process.arg(command);
+    } else {
+        // /K takes the validated resume command as shell syntax. Preserve
+        // the quotes around the Qoder profile path exactly once.
+        process.raw_arg(command);
+    }
+    process
+        .spawn()
+        .with_context(|| format!("failed to launch {target}"))?;
     Ok(())
-}
-
-/// Build a command string for PowerShell: `cd 'dir'; command`
-#[cfg(target_os = "windows")]
-fn build_powershell_command(command: &str, cwd: Option<&str>) -> String {
-    match cwd {
-        Some(dir) if !dir.is_empty() => {
-            format!("cd '{}'; {}", dir.replace('\'', "''"), command)
-        }
-        _ => command.to_string(),
-    }
-}
-
-/// Build a command string for CMD: `cd /d "dir" && command`
-#[cfg(target_os = "windows")]
-fn build_cmd_command(command: &str, cwd: Option<&str>) -> String {
-    match cwd {
-        Some(dir) if !dir.is_empty() => {
-            format!("cd /d \"{}\" && {}", dir.replace('"', "\"\""), command)
-        }
-        _ => command.to_string(),
-    }
 }
 
 // --- Linux terminal launchers ---
@@ -559,4 +508,29 @@ fn launch_linux_default(command: &str, cwd: Option<&str>) -> anyhow::Result<()> 
     }
 
     anyhow::bail!("no supported terminal emulator found; install gnome-terminal, konsole, or xterm")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_terminal_process;
+    use std::path::Path;
+
+    #[test]
+    fn windows_resume_preserves_the_literal_working_directory() {
+        let dir = r"C:\Users\示例 用户\[work] & demo";
+        for target in ["cmd", "powershell"] {
+            let process = windows_terminal_process(target, Some(dir));
+            assert_eq!(process.get_current_dir(), Some(Path::new(dir)));
+            assert!(
+                !process
+                    .get_args()
+                    .any(|arg| arg.to_string_lossy().contains(dir))
+            );
+        }
+        let terminal = windows_terminal_process("windows-terminal", Some(dir));
+        assert_eq!(
+            terminal.get_args().collect::<Vec<_>>(),
+            ["-d", dir, "cmd.exe", "/D", "/K"]
+        );
+    }
 }
