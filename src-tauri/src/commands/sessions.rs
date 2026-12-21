@@ -15,8 +15,9 @@ use crate::services::session_view::{
     build_session_turn_outline, session_window_bounds, subagent_meta_title, with_load_guard,
 };
 
+use super::AppState;
+use super::maintenance::{IndexUpdate, Start};
 use super::session_tail::try_tail_fast_path;
-use super::{AppState, MaintenanceGuard};
 
 /// Sentinel error returned when a load was cancelled mid-flight. Mapped
 /// to a typed string the frontend can ignore (rather than show as an
@@ -49,16 +50,22 @@ pub struct SessionOpenWindow {
 }
 
 pub async fn reindex(state: AppState) -> CommandResult<usize> {
-    let Some(guard) = MaintenanceGuard::try_acquire(&state) else {
-        return Err(CommandError::from(anyhow!(
-            "maintenance task already running"
-        )));
+    let guard = match state
+        .maintenance
+        .start_or_join(|pass| Some(pass.indexed))
+        .await
+    {
+        Start::Run(guard) => guard,
+        Start::Joined(indexed) => return Ok(indexed),
     };
 
-    let worker_state = state.clone();
-    super::blocking(move || {
-        let _guard = guard;
-        worker_state.indexer.reindex().map_err(anyhow::Error::from)
+    super::blocking(move || -> anyhow::Result<usize> {
+        let indexed = state.indexer.reindex()?;
+        guard.finish(IndexUpdate {
+            indexed,
+            pricing: None,
+        });
+        Ok(indexed)
     })
     .await
 }
@@ -68,7 +75,7 @@ pub async fn reindex_providers(
     aggressive: Option<bool>,
     state: AppState,
 ) -> CommandResult<usize> {
-    let Some(guard) = MaintenanceGuard::try_acquire(&state) else {
+    let Some(guard) = state.maintenance.try_acquire().await else {
         return Err(CommandError::from(anyhow!(
             "maintenance task already running"
         )));

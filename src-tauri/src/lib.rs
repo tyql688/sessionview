@@ -75,7 +75,7 @@ pub fn build_app_state(data_dir: &Path, events: Arc<dyn EventBus>) -> anyhow::Re
         db,
         indexer,
         events,
-        maintenance_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        maintenance: Default::default(),
         session_cache: Arc::new(crate::services::SessionCache::new(8)),
         // 16 entries / 32 MiB cap — covers a typical viewing burst without
         // blowing memory on multi-MB persisted outputs.

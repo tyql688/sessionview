@@ -10,8 +10,9 @@ use crate::pricing::{
 };
 use crate::services::{EventBus, ProviderSnapshotService};
 
+use super::AppState;
+use super::maintenance::{IndexUpdate, Start};
 use super::sessions::load_detail;
-use super::{AppState, MaintenanceGuard};
 
 #[derive(Clone, Serialize)]
 struct MaintenanceEventPayload {
@@ -109,15 +110,25 @@ pub async fn refresh_pricing_catalog(state: AppState) -> CommandResult<PricingCa
     // The owned task finishes even if the HTTP caller disconnects. Keep the
     // lock through both catalog storage and repricing; no scan may observe a
     // new catalog while writing stats computed from the previous one.
-    let Some(guard) = MaintenanceGuard::try_acquire(&state) else {
-        return Err(anyhow::anyhow!("maintenance task already running").into());
+    let guard = match state
+        .maintenance
+        .start_or_join(|pass| pass.pricing.clone())
+        .await
+    {
+        Start::Run(guard) => guard,
+        Start::Joined(pricing) => return Ok(pricing),
     };
     tokio::spawn(async move {
-        let _guard = guard;
         emit_maintenance(&*state.events, "refresh_usage", "started", None);
         let result = refresh_pricing_and_usage(state.clone()).await;
         match &result {
-            Ok(_) => emit_maintenance(&*state.events, "refresh_usage", "finished", None),
+            Ok((pricing, indexed)) => {
+                emit_maintenance(&*state.events, "refresh_usage", "finished", None);
+                guard.finish(IndexUpdate {
+                    indexed: *indexed,
+                    pricing: Some(pricing.clone()),
+                });
+            }
             Err(error) => emit_maintenance(
                 &*state.events,
                 "refresh_usage",
@@ -125,13 +136,15 @@ pub async fn refresh_pricing_catalog(state: AppState) -> CommandResult<PricingCa
                 Some(error.to_string()),
             ),
         }
-        result
+        result.map(|(pricing, _)| pricing)
     })
     .await
     .context("pricing refresh task failed")?
 }
 
-async fn refresh_pricing_and_usage(state: AppState) -> CommandResult<PricingCatalogStatus> {
+async fn refresh_pricing_and_usage(
+    state: AppState,
+) -> CommandResult<(PricingCatalogStatus, usize)> {
     // Bounded timeout: the first-use bootstrap awaits this before the initial
     // reindex, so a hung connection must not block indexing forever.
     // reqwest's rustls-no-provider feature requires an explicit process-wide
@@ -165,7 +178,7 @@ async fn refresh_pricing_and_usage(state: AppState) -> CommandResult<PricingCata
     // DB writes can wait on the busy timeout when another instance holds the
     // write lock — keep them off the async runtime like every other command.
     let stored_updated_at = updated_at.clone();
-    super::blocking(move || -> anyhow::Result<()> {
+    let indexed = super::blocking(move || -> anyhow::Result<usize> {
         state.db.with_transaction(|conn| {
             for (key, value) in [
                 (PRICING_CATALOG_JSON_KEY, body),
@@ -177,20 +190,22 @@ async fn refresh_pricing_and_usage(state: AppState) -> CommandResult<PricingCata
             }
             Ok(())
         }).context("failed to store pricing catalog")?;
-        state.indexer.reindex().context("prices updated but usage recalculation failed")?;
-        Ok(())
+        state.indexer.reindex().context("prices updated but usage recalculation failed")
     })
     .await?;
 
-    Ok(PricingCatalogStatus {
-        updated_at: Some(updated_at),
-        model_count,
-        needs_refresh: false,
-    })
+    Ok((
+        PricingCatalogStatus {
+            updated_at: Some(updated_at),
+            model_count,
+            needs_refresh: false,
+        },
+        indexed,
+    ))
 }
 
 pub async fn start_rebuild_index(state: AppState) -> CommandResult<bool> {
-    let Some(guard) = MaintenanceGuard::try_acquire(&state) else {
+    let Some(guard) = state.maintenance.try_acquire().await else {
         return Ok(false);
     };
 
@@ -234,7 +249,7 @@ pub async fn clear_usage_stats(state: AppState) -> CommandResult<()> {
 }
 
 pub async fn start_refresh_usage(state: AppState) -> CommandResult<bool> {
-    let Some(guard) = MaintenanceGuard::try_acquire(&state) else {
+    let Some(guard) = state.maintenance.try_acquire().await else {
         return Ok(false);
     };
 
