@@ -1,4 +1,5 @@
 pub(crate) mod parser;
+pub use parser::parse_session_file;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -87,11 +88,6 @@ impl DshProvider {
         Self { home_dir }
     }
 
-    /// Thin wrapper for tests — delegates to the free function in parser module.
-    pub fn parse_session(&self, path: &std::path::Path) -> Option<ParsedSession> {
-        parser::parse_session_file(path)
-    }
-
     fn sessions_dir(&self) -> PathBuf {
         self.home_dir.join("sessions")
     }
@@ -161,7 +157,7 @@ impl SessionProvider for DshProvider {
         let files = self.collect_session_files();
         let sessions: Vec<ParsedSession> = files
             .par_iter()
-            .filter_map(|path| parser::parse_session_file(path))
+            .filter_map(|path| parse_session_file(path))
             .collect();
         Ok(sessions)
     }
@@ -175,7 +171,7 @@ impl SessionProvider for DshProvider {
 
         let parsed: Vec<ParsedSession> = fresh
             .par_iter()
-            .filter_map(|path| parser::parse_session_file(path))
+            .filter_map(|path| parse_session_file(path))
             .collect();
 
         Ok(ScanOutcome {
@@ -195,7 +191,7 @@ impl SessionProvider for DshProvider {
                 "DSH session file not found: {source_path}"
             )));
         }
-        let parsed = parser::parse_session_file(&path).ok_or_else(|| {
+        let parsed = parse_session_file(&path).ok_or_else(|| {
             ProviderError::Parse(format!("failed to parse DSH session file '{source_path}'"))
         })?;
         Ok(LoadedSession::from_parsed(parsed))

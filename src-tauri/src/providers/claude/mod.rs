@@ -48,12 +48,6 @@ impl ClaudeProvider {
         Self { home_dir }
     }
 
-    /// Thin wrapper for tests — delegates to the free function in parser module.
-    pub fn parse_session(&self, path: &std::path::Path) -> Option<crate::provider::ParsedSession> {
-        let buf = path.to_path_buf();
-        parser::parse_session_file(&buf)
-    }
-
     fn projects_dir(&self) -> PathBuf {
         self.home_dir.join(".claude").join("projects")
     }

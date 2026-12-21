@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use sessionview_lib::models::{Message, MessageKind, MessageRole, Provider};
 use sessionview_lib::provider::{SessionProvider, SourceState};
 use sessionview_lib::providers::antigravity::AntigravityProvider;
-use sessionview_lib::providers::claude::ClaudeProvider;
+use sessionview_lib::providers::claude::parser as claude_parser;
 use sessionview_lib::providers::codex::CodexProvider;
 use sessionview_lib::providers::grok::GrokProvider;
 use sessionview_lib::providers::kimi::KimiProvider;
@@ -25,10 +25,7 @@ fn parse_temp_claude_jsonl(content: &str) -> sessionview_lib::provider::ParsedSe
     let dir = TempDir::new().expect("temp dir must be created");
     let path = dir.path().join("claude-temp.jsonl");
     fs::write(&path, content).expect("temp claude fixture must be written");
-    ClaudeProvider::new()
-        .expect("home dir must be available")
-        .parse_session(&path)
-        .expect("temp claude fixture must parse")
+    claude_parser::parse_session_file(&path).expect("temp claude fixture must parse")
 }
 
 // ---------------------------------------------------------------------------
@@ -37,11 +34,8 @@ fn parse_temp_claude_jsonl(content: &str) -> sessionview_lib::provider::ParsedSe
 
 #[test]
 fn claude_parses_message_count() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     // Expected messages:
     //  1. User: "Hello, can you help me debug..."
@@ -63,11 +57,8 @@ fn claude_parses_message_count() {
 
 #[test]
 fn claude_first_user_message_role_and_content() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     let first = &session.messages[0];
     assert_eq!(first.role, MessageRole::User);
@@ -80,11 +71,8 @@ fn claude_first_user_message_role_and_content() {
 
 #[test]
 fn claude_thinking_emitted_as_system_role() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     let thinking = session
         .messages
@@ -106,11 +94,8 @@ fn claude_thinking_emitted_as_system_role() {
 
 #[test]
 fn claude_tool_use_creates_tool_message() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     let tool_msg = session
         .messages
@@ -134,11 +119,8 @@ fn claude_tool_use_creates_tool_message() {
 
 #[test]
 fn claude_token_usage_attached_to_last_assistant_message() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     let last_assistant = session
         .messages
@@ -157,11 +139,8 @@ fn claude_token_usage_attached_to_last_assistant_message() {
 
 #[test]
 fn claude_project_path_extracted_from_cwd() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     assert_eq!(session.meta.project_path, "/home/user/my-project");
     assert_eq!(session.meta.project_name, "my-project");
@@ -169,11 +148,8 @@ fn claude_project_path_extracted_from_cwd() {
 
 #[test]
 fn claude_session_title_from_first_user_message() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     assert!(
         session.meta.title.contains("debug this Rust code"),
@@ -184,11 +160,8 @@ fn claude_session_title_from_first_user_message() {
 
 #[test]
 fn claude_extracts_model() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     assert_eq!(
         session.meta.model.as_deref(),
@@ -199,11 +172,8 @@ fn claude_extracts_model() {
 
 #[test]
 fn claude_extracts_version_and_branch() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     assert_eq!(
         session.meta.cc_version.as_deref(),
@@ -219,11 +189,8 @@ fn claude_extracts_version_and_branch() {
 
 #[test]
 fn claude_parses_system_subtypes() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude fixture must parse");
+    let session = claude_parser::parse_session_file(&path).expect("claude fixture must parse");
 
     use sessionview_lib::models::MessageRole;
     let system_msgs: Vec<&sessionview_lib::models::Message> = session
@@ -247,11 +214,9 @@ fn claude_parses_system_subtypes() {
 
 #[test]
 fn claude_normalizes_new_image_source_marker_format() {
-    let provider = ClaudeProvider::new().expect("home dir must be available");
     let path = fixtures_dir().join("claude_new_image_source_session.jsonl");
-    let session = provider
-        .parse_session(&path)
-        .expect("claude image fixture must parse");
+    let session =
+        claude_parser::parse_session_file(&path).expect("claude image fixture must parse");
 
     let first_user = session
         .messages
@@ -2709,16 +2674,13 @@ fn grok_resumed_subagent_links_to_spawning_parent() {
 // DSH (DeepSeek Harness) parser tests
 // ---------------------------------------------------------------------------
 
-use sessionview_lib::providers::dsh::DshProvider;
+use sessionview_lib::providers::dsh::{DshProvider, parse_session_file as parse_dsh_session_file};
 
 const DSH_FIXTURE_ID: &str = "session-11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
 fn parse_dsh_fixture() -> sessionview_lib::provider::ParsedSession {
-    let provider = DshProvider::with_home(PathBuf::from("/nonexistent"));
     let path = fixtures_dir().join("dsh_session.jsonl.zstd");
-    provider
-        .parse_session(&path)
-        .expect("dsh zstd fixture must parse")
+    parse_dsh_session_file(&path).expect("dsh zstd fixture must parse")
 }
 
 #[test]
@@ -2851,8 +2813,7 @@ fn dsh_parses_sidechain_headers() {
     let user = r#"{"type":"user/message","seq":1,"time":2,"data":{"content":[{"type":"text","text":"child work"}],"source":{"kind":"user"},"role":"user","id":"u1"},"surfaceOp":"append"}"#;
     fs::write(&path, format!("{header}\n{user}\n")).expect("fixture must be written");
 
-    let provider = DshProvider::with_home(PathBuf::from("/nonexistent"));
-    let session = provider.parse_session(&path).expect("fixture must parse");
+    let session = parse_dsh_session_file(&path).expect("fixture must parse");
     assert!(session.meta.is_sidechain);
     assert_eq!(session.meta.parent_id.as_deref(), Some(DSH_FIXTURE_ID));
 }
