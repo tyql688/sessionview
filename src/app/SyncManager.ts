@@ -34,6 +34,7 @@ export function createSyncManager(callbacks: SyncCallbacks) {
     // Sync open tab titles with latest tree data
     callbacks.syncTabsWithTree(treeData);
     window.dispatchEvent(new CustomEvent("usage-data-changed"));
+    return count > 0;
   }
 
   async function syncFromDisk(options?: { showSpinner?: boolean }) {
@@ -68,6 +69,7 @@ export function createSyncManager(callbacks: SyncCallbacks) {
 
   async function syncProviders(providers: string[], showSpinner = true) {
     if (providers.length === 0) return;
+    if (startup) await startup;
 
     if (syncInFlight) {
       pendingFullSync = true;
@@ -96,27 +98,27 @@ export function createSyncManager(callbacks: SyncCallbacks) {
    * First use: fetch prices and reprice the cached index in one backend job.
    * A failed fetch leaves existing usage intact and retries next launch.
    */
-  async function bootstrapPricingIfNeeded() {
+  async function bootstrapPricingIfNeeded(): Promise<boolean> {
     const t = (key: string): string => i18next.t(key);
     const pricing = await getPricingCatalogStatus().catch((error: unknown) => {
       toastError(String(error));
       return null;
     });
-    if (!pricing || (pricing.updated_at && !pricing.needs_refresh)) return;
+    if (!pricing || (pricing.updated_at && !pricing.needs_refresh)) return false;
 
     if (!pricing.updated_at) toastInfo(t("usage.firstUseBootstrap"));
     // The catalog fetch is a single short HTTP request but flaky networks are
     // common; retry with linear backoff before deferring to the next launch.
     const PRICING_FETCH_ATTEMPTS = 3;
     const RETRY_BACKOFF_MS = 2000;
-    for (let attempt = 1; attempt <= PRICING_FETCH_ATTEMPTS; attempt++) {
+    for (let attempt = 1; ; attempt++) {
       try {
         await refreshPricingCatalog();
-        return;
+        return true;
       } catch (error) {
         if (attempt === PRICING_FETCH_ATTEMPTS) {
           toastError(`${t("usage.firstUseBootstrapFailed")}: ${String(error)}`);
-          return;
+          return false;
         }
         await new Promise((resolve) => setTimeout(resolve, RETRY_BACKOFF_MS * attempt));
       }
@@ -128,19 +130,17 @@ export function createSyncManager(callbacks: SyncCallbacks) {
     // Show cached data instantly so the user doesn't stare at a spinner
     let cacheHit = false;
     try {
-      await refreshTree();
-      cacheHit = true;
+      cacheHit = await refreshTree();
     } catch (error) {
       console.warn("Cold start tree refresh failed before reindex:", error);
     }
     // Only dismiss spinner early on cache hit; keep it up on cache miss
     if (cacheHit) callbacks.setIsLoading(false);
 
-    await bootstrapPricingIfNeeded();
-
-    // Reindex in background
     try {
-      await reindex();
+      // A successful catalog refresh already commits a full index pass.
+      const indexed = await bootstrapPricingIfNeeded();
+      if (!indexed) await reindex();
       await refreshTree();
     } catch (e) {
       toastError(maintenanceErrorMessage(e));
@@ -153,6 +153,8 @@ export function createSyncManager(callbacks: SyncCallbacks) {
     syncFromDisk,
     syncProviders,
     refreshTree,
+    // The startup command and its maintenance event can complete together.
+    refreshAfterMaintenance: () => startup ?? refreshTree(),
     coldStart() {
       // StrictMode can replay the mount effect while the initial scan is running.
       startup ??= runColdStart().finally(() => {
