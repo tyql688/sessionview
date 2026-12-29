@@ -1,0 +1,87 @@
+name: Publish npm packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-npm:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Verify published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a release tag in vX.Y.Z format." >&2
+            exit 1
+          fi
+          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease |
+            jq -e '.isDraft == false and .isPrerelease == false'
+
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+
+      - name: Download and verify headless binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE_TAG" --pattern 'sessionview-headless-*' --dir headless-binaries
+          cd headless-binaries
+          for binary in sessionview-headless-*; do
+            [[ "$binary" == *.sha256 ]] || sha256sum --check "$binary.sha256"
+          done
+
+      - name: Generate and check all platform packages
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          node npm/scripts/generate-platform-packages.mjs "$version" headless-binaries npm-dist
+          jq -e --arg version "$version" --slurpfile template npm/sessionview/package.json '
+            .version == $version and
+            (.optionalDependencies | length > 0) and
+            .optionalDependencies == ($template[0].optionalDependencies | map_values($version))
+          ' npm-dist/sessionview/package.json
+
+      - name: Publish platform packages before the launcher
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${NODE_AUTH_TOKEN:?NPM_TOKEN is required}"
+          version="${RELEASE_TAG#v}"
+          for dir in npm-dist/sessionview-* npm-dist/sessionview; do
+            name=$(jq -er '.name' "$dir/package.json")
+            published=$(npm view "$name" versions --json | jq --arg v "$version" 'index($v) != null')
+            if [[ "$published" == true ]]; then
+              echo "$name@$version already published, skipping"
+              continue
+            fi
+            npm publish "./$dir" --access public --ignore-scripts
+          done
