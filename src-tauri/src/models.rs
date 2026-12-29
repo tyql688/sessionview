@@ -372,123 +372,6 @@ fn message_counts_for_usage(message: &Message) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Message, MessageRole, TokenTotals, TokenUsage, token_totals_from_messages};
-
-    fn message(timestamp: Option<&str>, model: Option<&str>, usage: TokenUsage) -> Message {
-        message_with_hash(timestamp, model, usage, None)
-    }
-
-    fn message_with_hash(
-        timestamp: Option<&str>,
-        model: Option<&str>,
-        usage: TokenUsage,
-        usage_hash: Option<&str>,
-    ) -> Message {
-        Message {
-            role: MessageRole::Assistant,
-            message_kind: None,
-            content: String::new(),
-            timestamp: timestamp.map(str::to_string),
-            tool_name: None,
-            tool_input: None,
-            tool_metadata: None,
-            token_usage: Some(usage),
-            model: model.map(str::to_string),
-            usage_hash: usage_hash.map(str::to_string),
-        }
-    }
-
-    fn usage(input: u32, output: u32, cache_read: u32, cache_write: u32) -> TokenUsage {
-        TokenUsage {
-            cache_creation_1h_input_tokens: 0,
-            input_tokens: input,
-            output_tokens: output,
-            cache_read_input_tokens: cache_read,
-            cache_creation_input_tokens: cache_write,
-        }
-    }
-
-    #[test]
-    fn token_totals_match_usage_indexing_requirements() {
-        let totals = token_totals_from_messages(&[
-            message(
-                Some("2026-04-10T10:00:00Z"),
-                Some("claude-opus-4-6"),
-                usage(100, 50, 20, 10),
-            ),
-            message(None, Some("claude-opus-4-6"), usage(1, 1, 1, 1)),
-            message(Some("2026-04-10T10:00:00Z"), None, usage(1, 1, 1, 1)),
-            message(
-                Some("2026-04-10T10:00:00Z"),
-                Some("<synthetic>"),
-                usage(1, 1, 1, 1),
-            ),
-            message_with_hash(
-                Some("2026-04-10T10:00:01Z"),
-                Some("claude-opus-4-6"),
-                usage(7, 3, 2, 1),
-                Some("msg-1:req-1"),
-            ),
-            message_with_hash(
-                Some("2026-04-10T10:00:02Z"),
-                Some("claude-opus-4-6"),
-                usage(700, 300, 200, 100),
-                Some("msg-1:req-1"),
-            ),
-        ]);
-
-        assert_eq!(
-            totals,
-            TokenTotals {
-                input_tokens: 800,
-                output_tokens: 350,
-                cache_read_tokens: 220,
-                cache_write_tokens: 110,
-            }
-        );
-    }
-
-    #[test]
-    fn token_totals_keep_final_cumulative_usage_per_hash() {
-        // Claude Code streams cumulative usage: the lines of one API call
-        // share a usage_hash and the output count grows line over line.
-        // The largest entry (the call's final total) must win regardless
-        // of line order.
-        let totals = token_totals_from_messages(&[
-            message_with_hash(
-                Some("2026-06-07T10:00:00Z"),
-                Some("claude-opus-4-8"),
-                usage(100, 5, 1000, 50),
-                Some("msg-1:req-1"),
-            ),
-            message_with_hash(
-                Some("2026-06-07T10:00:01Z"),
-                Some("claude-opus-4-8"),
-                usage(100, 480, 1000, 50),
-                Some("msg-1:req-1"),
-            ),
-            message_with_hash(
-                Some("2026-06-07T10:00:02Z"),
-                Some("claude-opus-4-8"),
-                usage(100, 60, 1000, 50),
-                Some("msg-1:req-1"),
-            ),
-        ]);
-
-        assert_eq!(
-            totals,
-            TokenTotals {
-                input_tokens: 100,
-                output_tokens: 480,
-                cache_read_tokens: 1000,
-                cache_write_tokens: 50,
-            }
-        );
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetail {
     pub meta: SessionMeta,
@@ -738,4 +621,121 @@ pub struct SessionCostRow {
     pub turns: u64,
     pub tokens: u64,
     pub cost: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Message, MessageRole, TokenTotals, TokenUsage, token_totals_from_messages};
+
+    fn message(timestamp: Option<&str>, model: Option<&str>, usage: TokenUsage) -> Message {
+        message_with_hash(timestamp, model, usage, None)
+    }
+
+    fn message_with_hash(
+        timestamp: Option<&str>,
+        model: Option<&str>,
+        usage: TokenUsage,
+        usage_hash: Option<&str>,
+    ) -> Message {
+        Message {
+            role: MessageRole::Assistant,
+            message_kind: None,
+            content: String::new(),
+            timestamp: timestamp.map(str::to_string),
+            tool_name: None,
+            tool_input: None,
+            tool_metadata: None,
+            token_usage: Some(usage),
+            model: model.map(str::to_string),
+            usage_hash: usage_hash.map(str::to_string),
+        }
+    }
+
+    fn usage(input: u32, output: u32, cache_read: u32, cache_write: u32) -> TokenUsage {
+        TokenUsage {
+            cache_creation_1h_input_tokens: 0,
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: cache_read,
+            cache_creation_input_tokens: cache_write,
+        }
+    }
+
+    #[test]
+    fn token_totals_match_usage_indexing_requirements() {
+        let totals = token_totals_from_messages(&[
+            message(
+                Some("2026-04-10T10:00:00Z"),
+                Some("claude-opus-4-6"),
+                usage(100, 50, 20, 10),
+            ),
+            message(None, Some("claude-opus-4-6"), usage(1, 1, 1, 1)),
+            message(Some("2026-04-10T10:00:00Z"), None, usage(1, 1, 1, 1)),
+            message(
+                Some("2026-04-10T10:00:00Z"),
+                Some("<synthetic>"),
+                usage(1, 1, 1, 1),
+            ),
+            message_with_hash(
+                Some("2026-04-10T10:00:01Z"),
+                Some("claude-opus-4-6"),
+                usage(7, 3, 2, 1),
+                Some("msg-1:req-1"),
+            ),
+            message_with_hash(
+                Some("2026-04-10T10:00:02Z"),
+                Some("claude-opus-4-6"),
+                usage(700, 300, 200, 100),
+                Some("msg-1:req-1"),
+            ),
+        ]);
+
+        assert_eq!(
+            totals,
+            TokenTotals {
+                input_tokens: 800,
+                output_tokens: 350,
+                cache_read_tokens: 220,
+                cache_write_tokens: 110,
+            }
+        );
+    }
+
+    #[test]
+    fn token_totals_keep_final_cumulative_usage_per_hash() {
+        // Claude Code streams cumulative usage: the lines of one API call
+        // share a usage_hash and the output count grows line over line.
+        // The largest entry (the call's final total) must win regardless
+        // of line order.
+        let totals = token_totals_from_messages(&[
+            message_with_hash(
+                Some("2026-06-07T10:00:00Z"),
+                Some("claude-opus-4-8"),
+                usage(100, 5, 1000, 50),
+                Some("msg-1:req-1"),
+            ),
+            message_with_hash(
+                Some("2026-06-07T10:00:01Z"),
+                Some("claude-opus-4-8"),
+                usage(100, 480, 1000, 50),
+                Some("msg-1:req-1"),
+            ),
+            message_with_hash(
+                Some("2026-06-07T10:00:02Z"),
+                Some("claude-opus-4-8"),
+                usage(100, 60, 1000, 50),
+                Some("msg-1:req-1"),
+            ),
+        ]);
+
+        assert_eq!(
+            totals,
+            TokenTotals {
+                input_tokens: 100,
+                output_tokens: 480,
+                cache_read_tokens: 1000,
+                cache_write_tokens: 50,
+            }
+        );
+    }
 }
